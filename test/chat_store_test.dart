@@ -1,0 +1,53 @@
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:mobile_llm_app/data/chat_store.dart';
+import 'package:mobile_llm_app/data/catalog.dart';
+
+void main() {
+  test(
+    'retry preserves partial answer, profile snapshot and image identity',
+    () async {
+      final db = ChatStore(NativeDatabase.memory());
+      addTearDown(db.close);
+      const p = Profile(prompt: 'original');
+      final (chat, attempt) = await db.begin(
+        null,
+        'e2bQ2',
+        p,
+        'Describe',
+        'photo.png',
+      );
+      await db.checkpoint(attempt, 'partial', 'stopped');
+      final id = (await db.turns(chat)).single.read<int>('id');
+      final retry = await db.begin(
+        chat,
+        'e2bQ2',
+        p,
+        'Describe',
+        'photo.png',
+        retryTurn: id,
+      );
+      await db.checkpoint(retry.$2, 'complete answer', 'complete');
+      await db.checkpoint(attempt, 'late event', 'generating');
+      await db.saveDefaults('e2bQ2', const Profile(prompt: 'new'));
+      final rows = await db.turns(chat);
+      expect(rows.map((r) => r.read<String>('answer')), [
+        'partial',
+        'complete answer',
+      ]);
+      expect(rows.map((r) => r.read<int>('id')).toSet(), {id});
+      expect(
+        Profile.decode((await db.chats()).single.read('settings')).prompt,
+        'original',
+      );
+      await db.deleteChat(chat);
+      expect(await db.turns(chat), isEmpty);
+    },
+  );
+  test('quants share projectors only within a model size', () {
+    final gg = catalog.where((m) => !m.isLiteRt).toList();
+    expect(gg.length, 4);
+    expect(gg[0].projector, gg[1].projector);
+    expect(gg[0].projector, isNot(gg[2].projector));
+  });
+}

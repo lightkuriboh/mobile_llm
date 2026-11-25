@@ -1,0 +1,165 @@
+import 'dart:io';
+
+import 'package:flutter_edge_ai/flutter_edge_ai.dart' as edge;
+import 'package:flutter_edge_ai_llama/flutter_edge_ai_llama.dart';
+import 'package:flutter_edge_ai_litertlm/flutter_edge_ai_litertlm.dart';
+
+import '../data/artifacts.dart';
+import '../data/catalog.dart';
+import '../data/chat_store.dart';
+
+typedef Exchange = ({String question, String? image, String answer});
+
+abstract interface class ChatRuntime {
+  Stream<String> answer(
+    ChatModel model,
+    Profile profile,
+    List<Exchange> history,
+    String text,
+    String? image,
+  );
+  Future<void> stop();
+  Future<void> release();
+}
+
+class LocalRuntime implements ChatRuntime {
+  LocalRuntime(this.files);
+  final ArtifactStore files;
+  edge.InferenceModel? _model;
+  edge.InferenceChat? _chat;
+  String? _key, _projector;
+  bool _stopped = false, _initialized = false;
+  String? get backend => _model?.activeBackend?.name;
+  Future<void> _init() async {
+    if (_initialized) return;
+    await edge.FlutterEdgeAi.initialize(
+      inferenceEngines: [
+        LlamaEngineProvider(projectorResolver: (_, _) async => _projector),
+        LiteRtLmEngine(),
+      ],
+    );
+    _initialized = true;
+  }
+
+  @override
+  Future<void> stop() async {
+    _stopped = true;
+    await _chat?.session.stopGeneration();
+  }
+
+  @override
+  Future<void> release() async {
+    try {
+      await _chat?.close();
+    } finally {
+      _chat = null;
+      final model = _model;
+      _model = null;
+      _key = null;
+      await model?.close();
+    }
+  }
+
+  Future<edge.Message> _user(String text, String? path) async => path == null
+      ? edge.Message.text(text: text, isUser: true)
+      : edge.Message.withImage(
+          text: text,
+          imageBytes: await File(path).readAsBytes(),
+          isUser: true,
+        );
+
+  @override
+  Stream<String> answer(
+    ChatModel model,
+    Profile profile,
+    List<Exchange> history,
+    String text,
+    String? image,
+  ) async* {
+    _stopped = false;
+    await _init();
+    final vision = files.vision(model);
+    if (!files.has(model.weights)) {
+      throw StateError('Install ${model.label} to continue this chat.');
+    }
+    if (!vision && (image != null || history.any((t) => t.image != null))) {
+      throw StateError(
+        'Import the matching projector to use this image conversation.',
+      );
+    }
+    final key = '${model.id}:${profile.encode()}:$vision';
+    try {
+      if (_key != key) {
+        await release();
+        _projector = model.projector != null && vision
+            ? files.file(model.projector!).path
+            : null;
+        await edge.FlutterEdgeAi.installModel(
+          modelType: edge.ModelType.gemma4,
+          fileType: model.isLiteRt
+              ? edge.ModelFileType.litertlm
+              : edge.ModelFileType.gguf,
+        ).fromFile(files.file(model.weights).path).install();
+        _model = await edge.FlutterEdgeAi.getActiveModel(
+          maxTokens: profile.window,
+          maxNumImages: vision ? 1 : null,
+          supportImage: vision,
+          preferredBackend: profile.backend == 'gpu'
+              ? edge.PreferredBackend.gpu
+              : edge.PreferredBackend.cpu,
+        );
+        _key = key;
+      }
+      if (_stopped) return;
+      final chat = _chat = await _model!.openChat(
+        systemInstruction: profile.prompt,
+        temperature: profile.temperature,
+        topP: profile.topP,
+        topK: profile.topK,
+        randomSeed: profile.seed,
+        maxOutputTokens: profile.output,
+        supportImage: vision,
+      );
+      var remaining =
+          profile.window -
+          profile.output -
+          128 -
+          await chat.session.sizeInTokens('${profile.prompt} $text') -
+          (image == null ? 0 : 256);
+      if (remaining < 0) {
+        throw StateError(
+          'Message exceeds the context budget. Shorten it or increase the window.',
+        );
+      }
+      final retained = <Exchange>[];
+      for (final turn in history.reversed) {
+        remaining -=
+            await chat.session.sizeInTokens('${turn.question} ${turn.answer}') +
+            16 +
+            (turn.image == null ? 0 : 256);
+        if (remaining < 0) break;
+        retained.add(turn);
+      }
+      final replay = <edge.Message>[];
+      for (final t in retained.reversed) {
+        replay.add(await _user(t.question, t.image));
+        replay.add(edge.Message.text(text: t.answer));
+      }
+      if (replay.isNotEmpty) await chat.clearHistory(replayHistory: replay);
+      if (_stopped) return;
+      await chat.addQueryChunk(await _user(text, image));
+      if (_stopped) return;
+      await for (final part in chat.generateChatResponseAsync()) {
+        if (_stopped) break;
+        if (part is edge.TextResponse) yield part.token;
+      }
+    } catch (_) {
+      await release();
+      rethrow;
+    } finally {
+      final chat = _chat;
+      _chat = null;
+      await chat?.close();
+    }
+  }
+}

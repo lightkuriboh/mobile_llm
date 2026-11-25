@@ -1,0 +1,145 @@
+import 'dart:convert';
+
+import 'package:drift/drift.dart';
+
+class Profile {
+  final String prompt, backend;
+  final double temperature, topP;
+  final int topK, window, output;
+  final int? seed;
+  const Profile({
+    this.prompt =
+        'Answer clearly. Describe what you can see in attached images.',
+    this.temperature = 1,
+    this.topP = .95,
+    this.topK = 64,
+    this.window = 2048,
+    this.output = 256,
+    this.backend = 'cpu',
+    this.seed,
+  });
+  String encode() => jsonEncode({
+    'prompt': prompt,
+    'temperature': temperature,
+    'topP': topP,
+    'topK': topK,
+    'window': window,
+    'output': output,
+    'backend': backend,
+    'seed': seed,
+  });
+  factory Profile.decode(String raw) {
+    final m = jsonDecode(raw);
+    return Profile(
+      prompt: m['prompt'],
+      temperature: (m['temperature'] as num).toDouble(),
+      topP: (m['topP'] as num).toDouble(),
+      topK: m['topK'],
+      window: m['window'],
+      output: m['output'],
+      backend: m['backend'],
+      seed: m['seed'],
+    );
+  }
+}
+
+class ChatStore extends GeneratedDatabase {
+  ChatStore(super.executor);
+  @override
+  int get schemaVersion => 1;
+  @override
+  Iterable<TableInfo<Table, Object?>> get allTables => const [];
+  @override
+  MigrationStrategy get migration => MigrationStrategy(
+    onCreate: (_) async {
+      await customStatement(
+        'CREATE TABLE profiles(model TEXT PRIMARY KEY, settings TEXT NOT NULL)',
+      );
+      await customStatement(
+        'CREATE TABLE chats(id INTEGER PRIMARY KEY, title TEXT NOT NULL, model TEXT NOT NULL, settings TEXT NOT NULL, updated INTEGER NOT NULL)',
+      );
+      await customStatement(
+        'CREATE TABLE turns(id INTEGER PRIMARY KEY, chat INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE, question TEXT NOT NULL, image TEXT)',
+      );
+      await customStatement(
+        'CREATE TABLE attempts(id INTEGER PRIMARY KEY, turn INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE, answer TEXT NOT NULL DEFAULT \'\', status TEXT NOT NULL, settings TEXT NOT NULL, error TEXT)',
+      );
+      await customStatement('CREATE INDEX chat_turns ON turns(chat,id)');
+      await customStatement('CREATE INDEX turn_attempts ON attempts(turn,id)');
+    },
+    beforeOpen: (_) async {
+      await customStatement('PRAGMA foreign_keys = ON');
+      await customStatement(
+        "UPDATE attempts SET status='interrupted' WHERE status='generating'",
+      );
+    },
+  );
+  Future<List<QueryRow>> chats() =>
+      customSelect('SELECT * FROM chats ORDER BY updated DESC,id DESC').get();
+  Future<List<QueryRow>> turns(int id) => customSelect(
+    'SELECT t.*, a.id AS attempt,a.answer,a.status,a.error FROM turns t JOIN attempts a ON a.turn=t.id WHERE chat=? ORDER BY t.id,a.id',
+    variables: [Variable(id)],
+  ).get();
+  Future<Profile> defaults(String model) async {
+    final r = await customSelect(
+      'SELECT settings FROM profiles WHERE model=?',
+      variables: [Variable(model)],
+    ).getSingleOrNull();
+    return r == null ? const Profile() : Profile.decode(r.read('settings'));
+  }
+
+  Future<void> saveDefaults(String model, Profile p) => customStatement(
+    'INSERT OR REPLACE INTO profiles VALUES(?,?)',
+    [model, p.encode()],
+  );
+  Future<void> saveSettings(int id, Profile p) => customStatement(
+    'UPDATE chats SET settings=? WHERE id=?',
+    [p.encode(), id],
+  );
+  Future<void> rename(int id, String name) =>
+      customStatement('UPDATE chats SET title=? WHERE id=?', [name, id]);
+  Future<void> deleteChat(int id) =>
+      customStatement('DELETE FROM chats WHERE id=?', [id]);
+  Future<(int, int)> begin(
+    int? chat,
+    String model,
+    Profile profile,
+    String text,
+    String? image, {
+    int? retryTurn,
+  }) => transaction(() async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final id =
+        chat ??
+        await customInsert(
+          'INSERT INTO chats(title,model,settings,updated) VALUES(?,?,?,?)',
+          variables: [
+            Variable(String.fromCharCodes(text.runes.take(56))),
+            Variable(model),
+            Variable(profile.encode()),
+            Variable(now),
+          ],
+        );
+    await customStatement('UPDATE chats SET updated=? WHERE id=?', [now, id]);
+    final turn =
+        retryTurn ??
+        await customInsert(
+          'INSERT INTO turns(chat,question,image) VALUES(?,?,?)',
+          variables: [Variable(id), Variable(text), Variable<String>(image)],
+        );
+    final attempt = await customInsert(
+      "INSERT INTO attempts(turn,status,settings) VALUES(?,'generating',?)",
+      variables: [Variable(turn), Variable(profile.encode())],
+    );
+    return (id, attempt);
+  });
+  Future<void> checkpoint(
+    int id,
+    String answer,
+    String status, [
+    String? error,
+  ]) => customStatement(
+    "UPDATE attempts SET answer=?,status=?,error=? WHERE id=? AND status='generating'",
+    [answer, status, error, id],
+  );
+}

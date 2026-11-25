@@ -1,0 +1,126 @@
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+import 'catalog.dart';
+
+class ArtifactStore extends ChangeNotifier {
+  ArtifactStore(this.root) {
+    channel.setMethodCallHandler((call) async {
+      if (call.method == 'progress' && current != null) {
+        progress = (call.arguments as int) / current!.bytes;
+        notifyListeners();
+      }
+    });
+  }
+  final Directory root;
+  static const channel = MethodChannel('pocket/files');
+  Artifact? current;
+  double progress = 0;
+  HttpClient? _client;
+  bool _cancelled = false;
+  File file(Artifact a) => File('${root.path}/${a.name}');
+  bool has(Artifact a) => file(a).existsSync();
+  bool vision(ChatModel m) => m.isLiteRt || has(m.projector!);
+  Future<void> cancel() async {
+    _cancelled = true;
+    _client?.close(force: true);
+    await channel.invokeMethod<void>('cancel');
+  }
+
+  Future<void> install(Artifact a, {required bool download}) async {
+    if (current != null || has(a)) return;
+    current = a;
+    progress = 0;
+    _cancelled = false;
+    notifyListeners();
+    final stage = File('${file(a).path}.${download ? "download" : "import"}');
+    try {
+      await root.create(recursive: true);
+      final offset = download && await stage.exists()
+          ? await stage.length()
+          : 0;
+      final space = await channel.invokeMethod<int>('space');
+      if (space != null && space < a.bytes - offset + 64 * 1024 * 1024) {
+        throw StateError('Insufficient free space for ${a.name}');
+      }
+      if (download) {
+        if (offset != a.bytes) await _download(a, stage, offset);
+        if (await stage.length() != a.bytes ||
+            (await sha256.bind(stage.openRead()).first).toString() != a.sha) {
+          await stage.delete();
+          throw StateError('Download verification failed. Try again.');
+        }
+      } else {
+        final uri = await channel.invokeMethod<String>('pick');
+        if (uri == null || _cancelled) return;
+        await channel.invokeMethod<void>('copy', {
+          'uri': uri,
+          'destination': stage.path,
+          'sha': a.sha,
+          'bytes': a.bytes,
+        });
+      }
+      if (!_cancelled) await stage.rename(file(a).path);
+    } finally {
+      _client?.close(force: true);
+      _client = null;
+      if (!download && await stage.exists()) await stage.delete();
+      current = null;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _download(Artifact a, File stage, int offset) async {
+    final client = _client = HttpClient()..autoUncompress = false;
+    final req = await client.getUrl(Uri.parse(a.url));
+    if (offset > 0) req.headers.set('Range', 'bytes=$offset-');
+    final response = await req.close();
+    final resume =
+        response.statusCode == 206 &&
+        response.headers.value('content-range')?.startsWith('bytes $offset-') ==
+            true;
+    if (!resume && response.statusCode != 200) {
+      throw HttpException('Download returned HTTP ${response.statusCode}');
+    }
+    final out = await stage.open(
+      mode: resume ? FileMode.append : FileMode.write,
+    );
+    var count = resume ? offset : 0;
+    var tick = count;
+    try {
+      await for (final chunk in response) {
+        if (_cancelled) break;
+        count += chunk.length;
+        if (count > a.bytes) throw StateError('Download exceeds expected size');
+        await out.writeFrom(chunk);
+        if (count - tick >= 4 * 1024 * 1024) {
+          tick = count;
+          progress = count / a.bytes;
+          notifyListeners();
+        }
+      }
+      if (_cancelled) throw StateError('Download paused');
+    } finally {
+      await out.close();
+    }
+  }
+
+  Future<void> remove(ChatModel model) async {
+    final p = model.projector;
+    final shared =
+        p != null &&
+        catalog.any(
+          (m) => m.id != model.id && m.projector == p && has(m.weights),
+        );
+    for (final a in [model.weights, if (p != null && !shared) p]) {
+      for (final suffix in ['', '.download', '.import']) {
+        final item = File('${file(a).path}$suffix');
+        if (await item.exists()) await item.delete();
+      }
+    }
+    notifyListeners();
+  }
+}
