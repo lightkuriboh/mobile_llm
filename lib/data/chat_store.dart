@@ -85,7 +85,9 @@ class ChatStore extends GeneratedDatabase {
       'SELECT settings FROM profiles WHERE model=?',
       variables: [Variable(model)],
     ).getSingleOrNull();
-    return r == null ? const Profile() : Profile.decode(r.read('settings'));
+    return r == null
+        ? const Profile()
+        : Profile.decode(r.read<String>('settings'));
   }
 
   Future<void> saveDefaults(String model, Profile p) => customStatement(

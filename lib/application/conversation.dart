@@ -43,11 +43,11 @@ class ConversationController extends ChangeNotifier {
         for (final row in await store.turns(chat)) {
           final id = row.read<int>('id');
           if (id == retryTurn) break;
-          if (row.read('status') == 'complete') {
+          if (row.read<String>('status') == 'complete') {
             history[id] = (
-              question: row.read('question'),
+              question: row.read<String>('question'),
               image: row.readNullable('image'),
-              answer: row.read('answer'),
+              answer: row.read<String>('answer'),
             );
           }
         }

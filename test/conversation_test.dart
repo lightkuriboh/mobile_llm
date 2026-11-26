@@ -66,8 +66,8 @@ void main() {
     await controller.stop();
     await pending;
     final row = (await db.turns(id!)).single;
-    expect(row.read('status'), 'stopped');
-    expect(row.read('answer'), 'first');
+    expect(row.read<String>('status'), 'stopped');
+    expect(row.read<String>('answer'), 'first');
   });
   test('cold open marks a streaming attempt interrupted and replays completed images', () async {
     final dir = await Directory.systemTemp.createTemp('chat-store-test');
@@ -88,7 +88,10 @@ void main() {
       await db.close();
       await dir.delete(recursive: true);
     });
-    expect((await db.turns(first.$1)).last.read('status'), 'interrupted');
+    expect(
+      (await db.turns(first.$1)).last.read<String>('status'),
+      'interrupted',
+    );
     final rt = ControlledRuntime();
     final send = ConversationController(db, rt).send(
       chat: first.$1,

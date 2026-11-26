@@ -166,9 +166,9 @@ class _HomeState extends State<_Home> {
 
   Future<void> open(QueryRow row) async {
     await clearDraft();
-    chat = row.read('id');
-    model = catalog.firstWhere((m) => m.id == row.read('model'));
-    profile = Profile.decode(row.read('settings'));
+    chat = row.read<int>('id');
+    model = catalog.firstWhere((m) => m.id == row.read<String>('model'));
+    profile = Profile.decode(row.read<String>('settings'));
     turns = await db.turns(chat!);
     tab = 0;
     refresh();
@@ -384,10 +384,12 @@ class _HomeState extends State<_Home> {
                     children: [
                       for (final r in chats)
                         ListTile(
-                          title: Text(r.read('title'), maxLines: 2),
+                          title: Text(r.read<String>('title'), maxLines: 2),
                           subtitle: Text(
                             catalog
-                                .firstWhere((m) => m.id == r.read('model'))
+                                .firstWhere(
+                                  (m) => m.id == r.read<String>('model'),
+                                )
                                 .label,
                           ),
                           onTap: () => guard(() => open(r)),
@@ -440,7 +442,8 @@ class _HomeState extends State<_Home> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               if (i == 0 ||
-                                  turns[i - 1].read('id') != r.read('id'))
+                                  turns[i - 1].read<int>('id') !=
+                                      r.read<int>('id'))
                                 Align(
                                   alignment: Alignment.centerRight,
                                   child: Card(
@@ -462,7 +465,7 @@ class _HomeState extends State<_Home> {
                                                     'Image unavailable',
                                                   ),
                                             ),
-                                          Text(r.read('question')),
+                                          Text(r.read<String>('question')),
                                         ],
                                       ),
                                     ),
@@ -475,7 +478,7 @@ class _HomeState extends State<_Home> {
                                 child: SelectableText(
                                   state == 'generating'
                                       ? (live.isEmpty ? status : live)
-                                      : r.read('answer'),
+                                      : r.read<String>('answer'),
                                 ),
                               ),
                               if (state != 'complete' && state != 'generating')

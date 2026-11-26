@@ -37,7 +37,8 @@ void main() {
       ]);
       expect(rows.map((r) => r.read<int>('id')).toSet(), {id});
       expect(
-        Profile.decode((await db.chats()).single.read('settings')).prompt,
+        Profile.decode((await db.chats()).single.read<String>('settings'))
+            .prompt,
         'original',
       );
       await db.deleteChat(chat);
