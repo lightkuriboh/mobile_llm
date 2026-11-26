@@ -9,4 +9,19 @@ On 26 November 2026 the exact E2B and E4B HauhauCS Q2_K_P GGUF files and matchin
 
 The timer covers runtime setup and generation of the first answer to each image. Each follow-up reopened the runtime and replayed the saved image and exchange. The two image runs per model provide a functional check. Phone memory requirements, thermal behavior and latency percentiles still need physical-device measurements. Q8 variants and the upstream LiteRT models have catalog entries and remain outside this measured set.
 
-The app and qualification runner both built in release mode. Flutter static analysis passed. Five automated tests covered model/projector pairing, database persistence, cancellation and duplicate sends, cold-start replay, and reset of chat settings to saved model defaults.
+## Vietnamese inference
+
+On the same emulator in airplane mode, the probe used the Vietnamese default system prompt and asked for the shape and color on the left, then on the right after reopening the runtime. Both models generated accented Vietnamese.
+
+| Model | Fixture results | Whole first response for images 1 and 2 |
+| --- | --- | --- |
+| E2B Q2_K_P | Correct on the first image and both restored follow-ups. On the swapped image, it reported red and used “quả cầu (circle)” for the shape, then incorrectly called the fixture Japan’s flag. | 9.5 s and 10.0 s |
+| E4B Q2_K_P | Correct shape and color on both first answers and both restored follow-ups. The 64-token cap cut off the summary of the first answer after it had identified the shape and color. | 28.4 s and 18.3 s |
+
+## Interactive release app
+
+The E2B Q2 weights and projector imported through Android’s document picker. The release app accepted a photo and identified the blue square in English offline. After a force-stop and relaunch, it reopened the conversation and identified the red circle from the saved photo without a new attachment.
+
+Switching the app to Vietnamese kept the existing English transcript and persisted across a force-stop. In a new Vietnamese chat, sending the photo without text submitted “Hãy mô tả ảnh này.” and generated a Vietnamese description. The description named both shapes and included an inconsistent opening phrase that called both shapes circles.
+
+The app and both variants of the qualification runner built in release mode. Flutter analysis passed. Seven automated tests covered model pairing, local persistence, cancellation, duplicate sends, cold-start replay, model defaults, and Vietnamese decimal input and accented chat titles.
