@@ -50,6 +50,7 @@ app.*.map.json
 # Local model and device test artifacts
 *.gguf
 *.litertlm
+*.pte
 *.apk
 
 # Generated from lib/l10n/*.arb by Flutter.

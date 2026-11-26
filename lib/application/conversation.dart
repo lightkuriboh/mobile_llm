@@ -91,8 +91,9 @@ class ConversationController extends ChangeNotifier {
           image,
         )) {
           if (stopping) continue;
-          if (delta.trim().isNotEmpty)
+          if (delta.trim().isNotEmpty) {
             ttftMs ??= elapsed.elapsedMicroseconds / 1000;
+          }
           live += delta;
           notifyListeners();
           if (timer.elapsedMilliseconds >= 500) {
