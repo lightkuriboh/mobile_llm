@@ -19,11 +19,10 @@ void main() async {
       ),
     ),
   );
-  final root = Directory(
-    '${(await getExternalStorageDirectory())!.path}/qualification',
-  );
+  final root = (await getExternalStorageDirectory())!;
   final report = File('${root.path}/results.jsonl');
   Future<void> record(Map<String, Object?> result) async {
+    debugPrint('Qualification ${jsonEncode(result)}');
     await report.writeAsString(
       '${jsonEncode(result)}\n',
       mode: FileMode.append,

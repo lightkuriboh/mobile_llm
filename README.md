@@ -32,7 +32,7 @@ The device probe uses the same inference adapter as the app. It checks the model
 ```sh
 flutter build apk --release --target-platform android-arm64 -t tool/qualify_android.dart
 adb install -r build/app/outputs/flutter-apk/app-release.apk
-fixture_dir=/sdcard/Android/data/dev.localchat.mobile_llm_app/files/qualification
+fixture_dir=/sdcard/Android/data/dev.localchat.mobile_llm_app/files
 adb shell mkdir -p "$fixture_dir"
 adb push /path/to/weights.gguf /path/to/matching-projector.gguf test/fixtures/1.png test/fixtures/2.png "$fixture_dir/"
 adb shell cmd connectivity airplane-mode enable
