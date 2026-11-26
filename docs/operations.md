@@ -1,0 +1,97 @@
+# Pocket Chat Android operations guide
+
+Use this guide to set up a checkout, build and run the ARM64 Android app, install a compatible model, and verify an offline conversation. Pocket Chat stores its messages and images locally. Model files are downloaded or imported separately.
+
+## Toolchain and device setup
+
+| Component | Project requirement |
+| --- | --- |
+| Flutter | Flutter 3.47.4 was used for the verified build. The project requires Dart 3.13.5 or a compatible newer Dart 3.13 release. |
+| Java | Use JDK 17 with the Android build. Flutter can use Android Studio’s bundled JDK if it is compatible with the Gradle wrapper. |
+| Android SDK | Install Platform Tools, Command-line Tools, Android SDK Platform 36, and NDK 28.2.13676358 for the verified Flutter version. The app derives compile SDK, target SDK and NDK from Flutter. |
+| Device | Use an `arm64-v8a` phone or ARM64 emulator with Android 11 or later (API 30). The functional probe used an 8 GiB ARM64 emulator. A model’s disk size alone cannot establish its peak RAM use. |
+
+From the repository root, check the toolchain and resolve dependencies.
+
+```sh
+flutter --version
+flutter doctor -v
+flutter doctor --android-licenses
+flutter pub get
+flutter gen-l10n
+flutter devices
+adb devices -l
+```
+
+Flutter populates `android/local.properties` with local SDK paths. The first build may need network access for Dart packages, Gradle dependencies, Flutter engine artifacts and pinned llama.cpp and LiteRT-LM native libraries. Keep `pubspec.lock` when reproducing a build. The generated classes in `lib/l10n/` are rebuilt from the tracked English and Vietnamese ARB files.
+
+For a physical device, enable USB debugging and authorize the workstation. For emulation, start an existing ARM64 virtual device in Android Studio Device Manager. Verify the selected device with:
+
+```sh
+adb -s <device-serial> shell getprop ro.product.cpu.abi
+adb -s <device-serial> shell getprop ro.build.version.sdk
+adb -s <device-serial> shell df -h /data
+```
+
+## Build and run
+
+Replace the example device ID with the ID from `flutter devices`. For hot reload, use the first command. For inference checks and representative timings, use release mode.
+
+```sh
+flutter run -d <device-id>
+flutter run --release -d <device-id>
+```
+
+Build and install a standalone APK:
+
+```sh
+flutter build apk --release --target-platform android-arm64
+adb -s <device-serial> install -r build/app/outputs/flutter-apk/app-release.apk
+adb -s <device-serial> shell am start -n dev.localchat.mobile_llm_app/.MainActivity
+```
+
+The current release build uses the local debug signing key. Production distribution requires an appropriate signing configuration. Use the same signing key for updates that preserve app data. Replacing an installed app with an APK signed by another key requires migrating or clearing the old installation. Uninstalling or clearing app storage deletes its chats, attachments, language preference and installed models.
+
+## Models and runtime settings
+
+1. Open **Models** and choose the variant. For a local GGUF, import both **Weights** and **Image projector** from Android’s document picker. **Download weights** and **Download image projector** fetch the pinned catalog artifacts. The catalog verifies byte size and SHA-256. The two quantizations of a model size share a projector. The LiteRT entries use one bundle each.
+2. Allow space for the app-owned copy and any source files still in Downloads. E2B Q2 with its projector uses 3.72 GiB. E4B Q2 with its projector uses 5.05 GiB. Use `adb shell df -h /data` to check space before copying multi-gigabyte files. For USB transfer, stage files with `adb -s <device-serial> push /path/to/file.gguf /sdcard/Download/`.
+3. Select **New chat**, send a text question, then attach a photo. If you send an image without text, the app submits a localized request to describe it. Remove source copies from Downloads only after confirming the model is installed and opens.
+4. Edit the system prompt, sampling, context window, output limit, seed, or compute backend with **Defaults** for future chats or the sliders icon for the current chat. Existing chats keep their saved settings. Start with CPU, 2,048 context tokens and 256 output tokens. A larger window or an unqualified GPU backend can increase resource use or fail to open.
+5. Choose **English**, **Tiếng Việt**, or **Device language** with the globe menu. To request a specific answer language, set it in the system prompt or ask in the message. Vietnamese decimal fields accept commas.
+
+The model catalog lives in [catalog.dart](../lib/data/catalog.dart). Provider setup lives in [runtime.dart](../lib/inference/runtime.dart). Model binaries belong outside Git. Removing a model in the app reclaims its installed artifacts when no other installed variant uses them. The transcript and its attachments stay in History.
+
+## Verify offline inference
+
+Use airplane mode on a test device after the files are installed. Send a question about the image. Force-stop the app, relaunch, and ask a question about the same image without attaching it again.
+
+```sh
+adb -s <device-serial> shell am force-stop dev.localchat.mobile_llm_app
+adb -s <device-serial> shell am start -n dev.localchat.mobile_llm_app/.MainActivity
+```
+
+Restore the device’s previous network setting when finished. Follow the [paired-image qualification procedure](../README.md#offline-image-qualification) for a repeatable E2B/E4B probe and see [observed results](android-verification.md). The probe temporarily replaces the interactive app because it shares the application ID. Build the default entry point again to return to the interactive app.
+
+## Run tests and check coverage
+
+```sh
+flutter analyze
+flutter test --coverage
+python3 tool/check_coverage.py
+```
+
+Use Python 3.9 or newer for the coverage checker. Flutter writes the raw report to `coverage/lcov.info`. The coverage checker reports line coverage per handwritten Dart file under `lib/` and fails below 90% or if any handwritten file is missing from the report. The checker excludes generated localization Dart files. Host tests use temporary SQLite databases, mock native plugins and model engines, and serve transfer fixtures on loopback. The device probe verifies native vision inference separately.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| `adb devices` shows `unauthorized` | Unlock the phone and accept its USB debugging prompt. Specify a serial when multiple devices are connected. |
+| SDK or NDK missing | Recheck `flutter doctor -v`, install the listed components in SDK Manager and confirm Flutter is using the intended SDK. |
+| Build dependency download fails | Check access to the host named in the build error and retry after connectivity is restored. Preserve pinned dependencies and checksums. |
+| `INSTALL_FAILED_NO_MATCHING_ABIS` | Use an ARM64 Android device or ARM64 emulator image. |
+| `INSTALL_FAILED_UPDATE_INCOMPATIBLE` | Check the signing key of the installed app before changing or removing the installation. |
+| File verification fails or image attachment is disabled | Match the exact catalog weights and corresponding E2B or E4B projector. Check the source is complete, then retry the import. |
+| Model fails to open or the process exits | Try CPU, a smaller context window and E2B Q2. Check storage and capture relevant output from `adb logcat -d -s flutter AndroidRuntime`. Only share logs after reviewing them for sensitive data. |
+| Old chats open but Send is disabled | Reinstall the former model variant from **Models** to continue that conversation. |

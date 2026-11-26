@@ -2,6 +2,8 @@
 
 Pocket Chat is an Android-first Flutter app for local Gemma 4 text and image conversations. Chat history, photos, model files and settings live on the device. Model acquisition is explicit. GGUF imports work offline.
 
+See the [Android operations guide](docs/operations.md) for setup, configuration, coverage, and troubleshooting.
+
 ## Run on Android
 
 Use Flutter 3.47.4 or a compatible Dart 3.13 SDK, the Android SDK and an arm64 Android device or emulator running API 30 or later.
@@ -21,7 +23,8 @@ Pocket Chat supports **English** and **Tiếng Việt**. The globe menu follows 
 
 ```sh
 flutter analyze
-flutter test
+flutter test --coverage
+python3 tool/check_coverage.py
 flutter build apk --release --target-platform android-arm64
 ```
 
