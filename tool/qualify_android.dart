@@ -1,4 +1,4 @@
-// Release-mode device probe. See README for the fixture directory layout.
+// Native device probe. See the operations guides for the fixture layout.
 import 'dart:convert';
 import 'dart:io';
 
@@ -22,10 +22,12 @@ void main() async {
   );
   const vietnamese = String.fromEnvironment('PROBE_LANGUAGE') == 'vi';
   const installed = bool.fromEnvironment('PROBE_USE_INSTALLED_MODELS');
-  final root = (await getExternalStorageDirectory())!;
-  final modelRoot = installed
-      ? Directory('${(await getApplicationSupportDirectory()).path}/models')
-      : root;
+  final support = await getApplicationSupportDirectory();
+  final root = Platform.isIOS
+      ? Directory('${support.path}/qualification')
+      : (await getExternalStorageDirectory())!;
+  await root.create(recursive: true);
+  final modelRoot = installed ? Directory('${support.path}/models') : root;
   final strings = lookupAppLocalizations(Locale(vietnamese ? 'vi' : 'en'));
   final report = File('${root.path}/results.jsonl');
   Future<void> record(Map<String, Object?> result) async {

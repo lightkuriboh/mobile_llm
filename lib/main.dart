@@ -23,8 +23,12 @@ import 'ui/settings.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final root = await getApplicationSupportDirectory();
+  if (Platform.isIOS) {
+    await ArtifactStore.channel.invokeMethod<void>('prepareStorage');
+  }
   final db = ChatStore(
     NativeDatabase.createInBackground(File('${root.path}/chat.sqlite')),
+    mediaDirectory: '${root.path}/media',
   );
   final files = ArtifactStore(Directory('${root.path}/models'));
   final preferences = SharedPreferencesAsync();
@@ -137,17 +141,10 @@ class _HomeState extends State<_Home> {
     super.initState();
     generation.addListener(onGeneration);
     guard(() async {
-      // A crash can leave a staged image or a partially copied SAF import.
+      // A crash can leave a staged image or a partially copied model import.
       final media = Directory('${app.root.path}/media');
       if (await media.exists()) {
-        final refs =
-            (await db
-                    .customSelect(
-                      'SELECT DISTINCT image FROM turns WHERE image IS NOT NULL',
-                    )
-                    .get())
-                .map((r) => r.read<String>('image'))
-                .toSet();
+        final refs = await db.referencedImages();
         await for (final f in media.list()) {
           if (f is File && !refs.contains(f.path)) await f.delete();
         }
