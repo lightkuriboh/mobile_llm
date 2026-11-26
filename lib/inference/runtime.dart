@@ -62,10 +62,15 @@ class LocalRuntime implements ChatRuntime {
         ? files.file(model.projector!).path
         : null;
     await edge.FlutterEdgeAi.installModel(
-      modelType: edge.ModelType.gemma4,
-      fileType: model.isLiteRt
-          ? edge.ModelFileType.litertlm
-          : edge.ModelFileType.gguf,
+      modelType: switch (model.family) {
+        ModelFamily.gemma4 => edge.ModelType.gemma4,
+        ModelFamily.qwen3 => edge.ModelType.qwen3,
+        ModelFamily.qwen35 => edge.ModelType.qwen35,
+      },
+      fileType: switch (model.format) {
+        ModelFormat.gguf => edge.ModelFileType.gguf,
+        ModelFormat.liteRtLm => edge.ModelFileType.litertlm,
+      },
     ).fromFile(files.file(model.weights).path).install();
     return edge.FlutterEdgeAi.getActiveModel(
       maxTokens: profile.window,
@@ -151,7 +156,7 @@ class LocalRuntime implements ChatRuntime {
     // A loaded vision model can also tokenize history. On a cold text
     // follow-up, use the text model to find out which images still fit.
     final startWithVision =
-        model.isLiteRt ||
+        model.embeddedVision ||
         image != null ||
         (_key?.model == model.id &&
             _key?.window == profile.window &&
@@ -181,7 +186,7 @@ class LocalRuntime implements ChatRuntime {
         retained.add(turn);
       }
       final needsVision =
-          model.isLiteRt ||
+          model.embeddedVision ||
           image != null ||
           retained.any((turn) => turn.image != null);
       if (needsVision && !files.vision(model)) {

@@ -63,12 +63,21 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
       }
       selectedURL = nil
       let destination = URL(fileURLWithPath: path)
+      let alternate: (size: Int64, digest: String)?
+      if let size = arguments["alternateBytes"] as? NSNumber,
+         let digest = arguments["alternateSha"] as? String {
+        alternate = (size.int64Value, digest)
+      } else {
+        alternate = nil
+      }
       let job = Transfer()
       transfer = job
       worker.async { [self] in
         let failureCode: String?
         do {
-          try job.copy(source, to: destination, size: bytes.int64Value, digest: sha) { count in
+          try job.copy(
+            source, to: destination, size: bytes.int64Value, digest: sha, alternate: alternate
+          ) { count in
             DispatchQueue.main.async { self.channel?.invokeMethod("progress", arguments: count) }
           }
           failureCode = nil
@@ -122,6 +131,7 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
 
     func copy(
       _ source: URL, to destination: URL, size: Int64, digest: String,
+      alternate: (size: Int64, digest: String)? = nil,
       progress: (Int64) -> Void
     ) throws {
       let scoped = source.startAccessingSecurityScopedResource()
@@ -142,10 +152,11 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
           var hash = SHA256()
           var count: Int64 = 0
           var lastReported: Int64 = 0
+          let maximumSize = max(size, alternate?.size ?? size)
           while let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty {
             try checkCancellation()
             count += Int64(chunk.count)
-            guard count <= size else { throw Failure.invalidFile }
+            guard count <= maximumSize else { throw Failure.invalidFile }
             try output.write(contentsOf: chunk)
             hash.update(data: chunk)
             if count - lastReported >= 16 * 1024 * 1024 {
@@ -155,7 +166,9 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
           }
           try checkCancellation()
           let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
-          guard count == size, actual == digest else { throw Failure.invalidFile }
+          let primaryMatch = count == size && actual == digest
+          let alternateMatch = count == alternate?.size && actual == alternate?.digest
+          guard primaryMatch || alternateMatch else { throw Failure.invalidFile }
           try output.synchronize()
         }
       }

@@ -54,13 +54,20 @@ The current release build uses the local debug signing key. Production distribut
 
 ## Models and runtime settings
 
-1. Open **Models** and choose the variant. For a local GGUF, import both **Weights** and **Image projector** from Android’s document picker. **Download weights** and **Download image projector** fetch the pinned catalog artifacts. The catalog verifies byte size and SHA-256. The two quantizations of a model size share a projector. The LiteRT entries use one bundle each.
+1. Open **Models** and choose the variant. For a local GGUF, import **Weights** and, for a vision model, its matching **Image projector** from Android’s document picker. **Download weights** and **Download image projector** fetch the pinned catalog artifacts. The catalog verifies byte size and SHA-256. The two Gemma GGUF quantizations within each model size share a projector. The LiteRT entries use one bundle each.
 2. Allow space for the app-owned copy and any source files still in Downloads. E2B Q2 with its projector uses 3.72 GiB. E4B Q2 with its projector uses 5.05 GiB. Use `adb shell df -h /data` to check space before copying multi-gigabyte files. For USB transfer, stage files with `adb -s <device-serial> push /path/to/file.gguf /sdcard/Download/`.
 3. Select **New chat**, send a text question, then attach a photo. If you send an image without text, the app submits a localized request to describe it. Remove source copies from Downloads only after confirming the model is installed and opens.
 4. Edit the system prompt, sampling, context window, output limit, seed, or compute backend with **Defaults** for future chats or the sliders icon for the current chat. Existing chats keep their saved settings. Start with CPU, 2,048 context tokens and 256 output tokens. A larger window or an unqualified GPU backend can increase resource use or fail to open.
 5. Choose **English**, **Tiếng Việt**, or **Device language** with the globe menu. To request a specific answer language, set it in the system prompt or ask in the message. Vietnamese decimal fields accept commas.
 
 The model catalog lives in [catalog.dart](../lib/data/catalog.dart). Provider setup lives in [runtime.dart](../lib/inference/runtime.dart). Model binaries belong outside Git. Removing a model in the app reclaims its installed artifacts when no other installed variant uses them. The transcript and its attachments stay in History.
+
+### Qwen on Android and iOS
+
+- **Qwen3.5 2B · Q4_K_M** uses llama.cpp. Import the HauhauCS GGUF weights and its F16 projector for photo chat, or download both pinned artifacts from Models. The earlier local GGUF and the current published revision have separate approved checksums. Pocket Chat verifies the earlier file before correcting its GGUF tokenizer type in the app-owned copy. The source file stays intact. [Pinned publisher revision](https://huggingface.co/HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive/tree/2bcf35c1ebf62c837c12c1aa90b578ff4717e831)
+- **Qwen3 0.6B · Q8_0** accepts the fingerprinted local Heretic GGUF via Import. It supports text chat. The Models row offers import from an existing file.
+
+The native probe accepts `--dart-define=PROBE_MODEL=qwen35_2b_q4,qwen3_06b_q8` to run both models and `--dart-define=PROBE_LANGUAGE=vi` for Vietnamese. Stage both weight files and the Qwen3.5 projector alongside the image fixtures using the platform-specific probe paths.
 
 Cancelling a download keeps its staged bytes. **Models** shows the downloaded size and offers **Resume download** and **Discard download** for each staged file. Cancelling during verification keeps the staged bytes for the next verification attempt.
 

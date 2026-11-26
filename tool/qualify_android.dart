@@ -21,6 +21,7 @@ void main() async {
     ),
   );
   const vietnamese = String.fromEnvironment('PROBE_LANGUAGE') == 'vi';
+  const selection = String.fromEnvironment('PROBE_MODEL');
   const installed = bool.fromEnvironment('PROBE_USE_INSTALLED_MODELS');
   final support = await getApplicationSupportDirectory();
   final root = Platform.isIOS
@@ -41,14 +42,17 @@ void main() async {
 
   final store = ArtifactStore(modelRoot);
   final runtime = LocalRuntime(store);
-  try {
-    final model = catalog.firstWhere(
-      (m) => store.has(m.weights) && store.vision(m),
-    );
+  Future<void> qualify(ChatModel model) async {
     for (final a in [model.weights, ?model.projector]) {
-      final sha = (await sha256.bind(store.file(a).openRead()).first)
-          .toString();
-      if (sha != a.sha) throw StateError('Incorrect digest for ${a.name}');
+      final file = store.file(a);
+      final sha = (await sha256.bind(file.openRead()).first).toString();
+      final size = await file.length();
+      final prepared = a.alternateImport;
+      if (prepared?.bytes == size && prepared?.preparedSha == sha) continue;
+      if (!a.acceptsImport(size, sha)) {
+        throw StateError('Incorrect digest for ${a.name}');
+      }
+      await store.prepareVerifiedImport(a, file);
     }
     await record({
       'model': model.id,
@@ -60,6 +64,22 @@ void main() async {
       temperature: 0,
       prompt: strings.defaultPrompt,
     );
+    if (selection.isNotEmpty) {
+      final question = vietnamese
+          ? 'Thủ đô của Việt Nam là gì? Trả lời ngắn gọn.'
+          : 'What is the capital of Vietnam? Answer briefly.';
+      final answer = await runtime
+          .answer(model, profile, [], question, null)
+          .join();
+      await record({
+        'question': question,
+        'answer': answer,
+        'backend': runtime.backend,
+      });
+      if (model.projector == null && !model.embeddedVision) {
+        return;
+      }
+    }
     for (final index in [1, 2]) {
       final path = '${root.path}/$index.png';
       const question = vietnamese
@@ -89,6 +109,19 @@ void main() async {
           )
           .join();
       await record({'fixture': index, 'restored': follow});
+      await runtime.release();
+    }
+  }
+
+  try {
+    final models = selection.isEmpty
+        ? [catalog.firstWhere((m) => store.has(m.weights) && store.vision(m))]
+        : [
+            for (final id in selection.split(','))
+              catalog.firstWhere((m) => m.id == id),
+          ];
+    for (final model in models) {
+      await qualify(model);
       await runtime.release();
     }
     await record({'finished': true});

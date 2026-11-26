@@ -73,7 +73,11 @@ void main() {
     });
   });
   test('quants share projectors only within a model size', () {
-    final gg = catalog.where((m) => !m.isLiteRt).toList();
+    final gg = catalog
+        .where(
+          (m) => m.family == ModelFamily.gemma4 && m.format == ModelFormat.gguf,
+        )
+        .toList();
     expect(gg.length, 4);
     expect(gg[0].projector, gg[1].projector);
     expect(gg[0].projector, isNot(gg[2].projector));

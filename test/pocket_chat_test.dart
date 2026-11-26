@@ -115,6 +115,28 @@ class Harness {
 }
 
 void main() {
+  testWidgets('the text-only Qwen model opens and sends without a projector', (
+    tester,
+  ) async {
+    final h = Harness(tester);
+    h.files.root.createSync();
+    h.files.file(qwen3.weights).createSync();
+    await h.mount();
+    expect(find.text(qwen3.label), findsOneWidget);
+    expect(find.text('Text only'), findsOneWidget);
+    final attach = tester.widget<IconButton>(
+      find.widgetWithIcon(IconButton, Icons.add_photo_alternate_outlined),
+    );
+    expect(attach.onPressed, isNull);
+    await h.type('Xin chào');
+    await h.icon('Send');
+    expect(h.engine.questions, ['Xin chào']);
+    expect(
+      (await tester.runAsync(h.db.chats))!.single.read<String>('model'),
+      qwen3.id,
+    );
+  });
+
   testWidgets('a staged first download can be discarded after reopening', (
     tester,
   ) async {

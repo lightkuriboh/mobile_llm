@@ -66,15 +66,16 @@ class ModelsView extends StatelessWidget {
                   ? () => act(context, () => files.install(a, download: false))
                   : null,
             ),
-            IconButton(
-              tooltip: partial > 0
-                  ? strings.resumeDownload
-                  : strings.downloadArtifact(label.toLowerCase()),
-              icon: const Icon(Icons.download_outlined),
-              onPressed: enabled
-                  ? () => act(context, () => files.install(a, download: true))
-                  : null,
-            ),
+            if (a.url != null)
+              IconButton(
+                tooltip: partial > 0
+                    ? strings.resumeDownload
+                    : strings.downloadArtifact(label.toLowerCase()),
+                icon: const Icon(Icons.download_outlined),
+                onPressed: enabled
+                    ? () => act(context, () => files.install(a, download: true))
+                    : null,
+              ),
           ],
           if (partial > 0)
             IconButton(
@@ -147,9 +148,9 @@ class ModelsView extends StatelessWidget {
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     Text(
-                      m.isLiteRt
+                      m.format == ModelFormat.liteRtLm
                           ? strings.instructionTuned
-                          : 'HauhauCS Aggressive · GGUF',
+                          : [m.edition, 'GGUF'].nonNulls.join(' · '),
                     ),
                     artifact(context, m.weights, strings.weights),
                     if (m.projector case final p?)

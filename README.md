@@ -1,6 +1,6 @@
 # Pocket Chat
 
-Pocket Chat runs local Gemma 4 text and image conversations on Android and iOS. Chat history, photos, model files and settings live on the device. Model acquisition is explicit. GGUF imports work offline.
+Pocket Chat runs local text and image conversations with Gemma 4 and Qwen on Android and iOS. Chat history, photos, model files and settings live on the device. Model acquisition is explicit. GGUF imports work offline.
 
 See the [Android operations guide](docs/operations.md) and [iOS operations guide](docs/ios-operations.md) for setup, configuration, and troubleshooting.
 
@@ -13,7 +13,7 @@ flutter pub get
 flutter run --release -d <android-device-id>
 ```
 
-Open **Models** and select **Import weights** or **Download weights** on the desired variant. For a HauhauCS GGUF, also import or download the matching E2B or E4B **Image projector**. Both quantizations of a size share the verified projector. The LiteRT instruction-tuned entries include their encoder in a single bundle. Select **New chat**, attach a photo and enter a question. After installation, conversations work in airplane mode. The first launch of a newly selected model can take time.
+Open **Models** and select **Import weights** or **Download weights** on the desired variant. For a vision GGUF, also install its matching **Image projector**. Qwen3.5 2B supports text and photos. The import-only Qwen3 0.6B supports text. The LiteRT instruction-tuned entries include their encoder in a single bundle. Select **New chat**, attach a photo and enter a question. After installation, conversations work in airplane mode. The first launch of a newly selected model can take time.
 
 The Models screen edits per-model **Defaults**. The settings button in an open chat adjusts that chat’s prompt and sampling parameters. **History** reopens, renames and deletes conversations. Removing weights preserves transcripts. Interrupted attempts remain visible and can be retried.
 

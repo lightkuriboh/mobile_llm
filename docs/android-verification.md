@@ -25,3 +25,14 @@ The E2B Q2 weights and projector imported through Android’s document picker. T
 Switching the app to Vietnamese kept the existing English transcript and persisted across a force-stop. In a new Vietnamese chat, sending the photo without text submitted “Hãy mô tả ảnh này.” and generated a Vietnamese description. The description named both shapes and included an inconsistent opening phrase that called both shapes circles.
 
 The app and both variants of the qualification runner built in release mode. Flutter analysis passed. Seven automated tests covered model pairing, local persistence, cancellation, duplicate sends, cold-start replay, model defaults, and Vietnamese decimal input and accented chat titles.
+
+## Qwen on Android and iOS
+
+On 26 November 2026 the Android ARM64 emulator in airplane mode and the iPhone 16 Pro simulator on iOS 18.4 ran the local Qwen GGUF files through llama.cpp on CPU. The Qwen3.5 probe verified the older weights, corrected the tokenizer metadata in the app-owned copy, and verified the matching projector.
+
+| Model | Android | iOS simulator |
+| --- | --- | --- |
+| Qwen3.5 2B Q4_K_M | Correct target shape and color on both first responses and both reopened follow-ups. The first response also mentioned the right-hand shape. | Correct shape and color on both first responses and both reopened follow-ups. |
+| Qwen3 0.6B Q8_0 | Answered Hà Nội in Vietnamese. | Answered Hà Nội in Vietnamese. |
+
+Qwen3.5 incorrectly answered Ho Chi Minh City to the capital question on both emulators. The image tests used simple synthetic fixtures. Physical-device and GPU results remain pending.

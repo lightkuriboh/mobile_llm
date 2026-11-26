@@ -39,6 +39,9 @@ class MainActivity : FlutterActivity() {
                     val dest = File(call.argument<String>("destination")!!)
                     val sha = call.argument<String>("sha")!!
                     val size = call.argument<Number>("bytes")!!.toLong()
+                    val alternateSize = call.argument<Number>("alternateBytes")?.toLong()
+                    val alternateSha = call.argument<String>("alternateSha")
+                    val maximumSize = maxOf(size, alternateSize ?: size)
                     cancelled.set(false)
                     worker.execute {
                         try {
@@ -53,7 +56,7 @@ class MainActivity : FlutterActivity() {
                                         val n = input.read(buffer)
                                         if (n < 0) break
                                         total += n
-                                        if (total > size) throw InvalidArtifact()
+                                        if (total > maximumSize) throw InvalidArtifact()
                                         output.write(buffer, 0, n)
                                         digest.update(buffer, 0, n)
                                         if (total - last >= 16L * 1024 * 1024) {
@@ -65,7 +68,9 @@ class MainActivity : FlutterActivity() {
                                 }
                             }
                             val actual = digest.digest().joinToString("") { "%02x".format(it) }
-                            if (total != size || actual != sha) throw InvalidArtifact()
+                            val primary = total == size && actual == sha
+                            val alternate = total == alternateSize && actual == alternateSha
+                            if (!primary && !alternate) throw InvalidArtifact()
                             runOnUiThread { result.success(null) }
                         } catch (e: Exception) {
                             dest.delete()

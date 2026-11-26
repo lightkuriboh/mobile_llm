@@ -18,6 +18,8 @@ For a physical iPhone, open `ios/Runner.xcworkspace` in Xcode, select the Runner
 
 ## Install a model and verify offline
 
+The shared [Qwen setup notes](operations.md#qwen-on-android-and-ios) describe the supported GGUF files and how they are verified.
+
 1. Place the exact E2B Q2 weights and corresponding image projector listed in the Models tab in Files. Select the import button on each row. The download button can also fetch each pinned artifact, and staged downloads can be resumed or discarded.
 2. Select **New chat**. Send a short text question, attach an image from Photos, and ask about its contents. Start with CPU, the default context window and E2B Q2. Model file size does not establish whether an iPhone has enough memory to run it.
 3. Turn on Airplane Mode. Force-quit and reopen Pocket Chat, open the same chat from History, and ask a follow-up about the original image. Edit the chat settings and reopen it again to confirm persistence.

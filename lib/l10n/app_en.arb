@@ -33,6 +33,7 @@
   "rename": "Rename",
   "delete": "Delete",
   "textAndImages": "Text and images",
+  "textOnlyModel": "Text only",
   "textOnly": "Text only · install the image projector for photos",
   "modelRequired": "Model requires installation",
   "emptyChat": "Start a conversation",

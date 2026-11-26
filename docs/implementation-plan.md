@@ -3,6 +3,8 @@
 **Proposed for implementation · 25 November 2026**  
 The first deliverable is a release-mode Android build that correctly answers a question about an image using the supplied E2B GGUF and projector. Repeat with E4B before investing in the rest of the app. Both are Android P0 targets. Use the local file fingerprints, runtime contract and storage rules in the [design document](design.md).
 
+**Current sequence.** Qualify Qwen3 and Qwen3.5 on the native apps, then evaluate ExecuTorch as the next inference engine. The mobile PWA follows that work.
+
 ## Milestones
 
 | Milestone | Depends on | Evidence that closes it |
@@ -81,8 +83,8 @@ Run the same chat and storage fixtures in the web worker and native clients. Mai
 ## F  Extend to desktop and another small model
 
 1. Package macOS, Windows and Linux with the shared native SQLite and object store. Add file selection and keyboard interaction. Qualify one named OS/architecture per platform through cold install, offline restore, image send, cancellation and uninstall. Report packaging, accelerator and CPU behavior separately.
-2. Add the local `Qwen3-0.6B-heretic-abliterated-uncensored.Q8_0.gguf` as a text-only catalog revision. Inspect the tokenizer/template, limits and effective system-role support. Run deterministic adapter tests and a real two-turn conversation with a saved prompt. Verify that photo and direct-audio controls disappear for that model and return for Gemma without losing prior attachments.
-3. Introduce another engine only when a selected model or measured requirement needs it. Require the same contract suite for streamed output, stop, release, context restoration, unsupported modalities and prompt/settings propagation. Keep the registration change in composition and the implementation under inference. A new model using an existing engine should require only a catalog/profile entry and qualification fixtures.
+2. Add the local `Qwen3-0.6B-heretic-abliterated-uncensored.Q8_0.gguf` as a text-only catalog revision and Qwen3.5 2B GGUF with its matching projector for text and images. Inspect the tokenizer/template, limits and effective system-role support. Run deterministic adapter tests and a real two-turn conversation with a saved prompt. Verify that photo and direct-audio controls disappear for that model and return for Gemma without losing prior attachments.
+3. Evaluate ExecuTorch with a pinned, device-appropriate `.pte` export and compare it with the corresponding native baseline. Require the same contract suite for streamed output, stop, release, context restoration, unsupported modalities and prompt/settings propagation. Keep the registration change in composition and the implementation under inference. A new model using an existing engine should require only a catalog/profile entry and qualification fixtures.
 
 ## Decisions to record during implementation
 

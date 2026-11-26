@@ -1,15 +1,46 @@
 class Artifact {
-  final String name, sha, url;
+  final String name, sha;
   final int bytes;
-  const Artifact(this.name, this.sha, this.bytes, this.url);
+  final String? url;
+  final ({int bytes, String sha, int tokenTypeOffset, String preparedSha})?
+  alternateImport;
+
+  const Artifact(
+    this.name,
+    this.sha,
+    this.bytes, [
+    this.url,
+    this.alternateImport,
+  ]);
+
+  bool acceptsImport(int size, String digest) =>
+      (size == bytes && digest == sha) ||
+      (alternateImport?.bytes == size && alternateImport?.sha == digest);
 }
+
+enum ModelFamily { gemma4, qwen3, qwen35 }
+
+enum ModelFormat { gguf, liteRtLm }
 
 class ChatModel {
   final String id, label;
+  final ModelFamily family;
+  final ModelFormat format;
   final Artifact weights;
   final Artifact? projector;
-  const ChatModel(this.id, this.label, this.weights, [this.projector]);
-  bool get isLiteRt => weights.name.endsWith('.litertlm');
+  final bool embeddedVision;
+  final String? edition;
+
+  const ChatModel(
+    this.id,
+    this.label,
+    this.weights, {
+    required this.family,
+    required this.format,
+    this.projector,
+    this.embeddedVision = false,
+    this.edition,
+  });
 }
 
 const e2bQ2 = Artifact(
@@ -60,11 +91,105 @@ const e4bLite = Artifact(
   3659530240,
   'https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/f254b5ba6e36f7d89cc7892e268e9877bc20f0a0/gemma-4-E4B-it.litertlm',
 );
+const _qwen35Source =
+    'https://huggingface.co/HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive/resolve/2bcf35c1ebf62c837c12c1aa90b578ff4717e831';
+const qwen35Weights = Artifact(
+  'Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf',
+  'be3ccca13a9d1bc8b67165ea80bd103cd6151a37ad131183cc7ca388f78d9517',
+  1270808032,
+  '$_qwen35Source/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf',
+  // Same tensors with an earlier chat template and UINT32 token-type metadata.
+  (
+    bytes: 1270808000,
+    sha: '55d6c24cbfcaed4bcf3343e276557ebcf6acd923310d67f75d3440caf977e941',
+    tokenTypeOffset: 4854603,
+    preparedSha:
+        '9e692f11018fd56d67dbc8ec3ff8646e70f1dddca2151a7eb2988b9cd36fe382',
+  ),
+);
+const qwen35Projector = Artifact(
+  'mmproj-Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-f16.gguf',
+  'a86ac75fbd9a11d1883c688969d88a11d3d24a729cc7e181833fd2e1b3865c9d',
+  668226688,
+  '$_qwen35Source/mmproj-Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-f16.gguf',
+);
+const qwen3Weights = Artifact(
+  'Qwen3-0.6B-heretic-abliterated-uncensored.Q8_0.gguf',
+  'a7d6bd3e00bbc2ab41f99bd436dc53b02e613b34855b4750d56370cbb1e8e558',
+  639447584,
+);
+
+const qwen35 = ChatModel(
+  'qwen35_2b_q4',
+  'Qwen3.5 2B · Q4_K_M',
+  qwen35Weights,
+  family: ModelFamily.qwen35,
+  format: ModelFormat.gguf,
+  projector: qwen35Projector,
+  edition: 'HauhauCS Aggressive',
+);
+const qwen3 = ChatModel(
+  'qwen3_06b_q8',
+  'Qwen3 0.6B · Q8_0',
+  qwen3Weights,
+  family: ModelFamily.qwen3,
+  format: ModelFormat.gguf,
+  edition: 'Heretic',
+);
+
 const catalog = [
-  ChatModel('e2bQ2', 'Gemma 4 E2B · Q2_K_P', e2bQ2, e2bVision),
-  ChatModel('e2bQ8', 'Gemma 4 E2B · Q8_K_P', e2bQ8, e2bVision),
-  ChatModel('e2bLite', 'Gemma 4 E2B-IT · LiteRT', e2bLite),
-  ChatModel('e4bQ2', 'Gemma 4 E4B · Q2_K_P', e4bQ2, e4bVision),
-  ChatModel('e4bQ8', 'Gemma 4 E4B · Q8_K_P', e4bQ8, e4bVision),
-  ChatModel('e4bLite', 'Gemma 4 E4B-IT · LiteRT', e4bLite),
+  ChatModel(
+    'e2bQ2',
+    'Gemma 4 E2B · Q2_K_P',
+    e2bQ2,
+    family: ModelFamily.gemma4,
+    format: ModelFormat.gguf,
+    projector: e2bVision,
+    edition: 'HauhauCS Aggressive',
+  ),
+  ChatModel(
+    'e2bQ8',
+    'Gemma 4 E2B · Q8_K_P',
+    e2bQ8,
+    family: ModelFamily.gemma4,
+    format: ModelFormat.gguf,
+    projector: e2bVision,
+    edition: 'HauhauCS Aggressive',
+  ),
+  ChatModel(
+    'e2bLite',
+    'Gemma 4 E2B-IT · LiteRT',
+    e2bLite,
+    family: ModelFamily.gemma4,
+    format: ModelFormat.liteRtLm,
+    embeddedVision: true,
+  ),
+  ChatModel(
+    'e4bQ2',
+    'Gemma 4 E4B · Q2_K_P',
+    e4bQ2,
+    family: ModelFamily.gemma4,
+    format: ModelFormat.gguf,
+    projector: e4bVision,
+    edition: 'HauhauCS Aggressive',
+  ),
+  ChatModel(
+    'e4bQ8',
+    'Gemma 4 E4B · Q8_K_P',
+    e4bQ8,
+    family: ModelFamily.gemma4,
+    format: ModelFormat.gguf,
+    projector: e4bVision,
+    edition: 'HauhauCS Aggressive',
+  ),
+  ChatModel(
+    'e4bLite',
+    'Gemma 4 E4B-IT · LiteRT',
+    e4bLite,
+    family: ModelFamily.gemma4,
+    format: ModelFormat.liteRtLm,
+    embeddedVision: true,
+  ),
+  qwen35,
+  qwen3,
 ];

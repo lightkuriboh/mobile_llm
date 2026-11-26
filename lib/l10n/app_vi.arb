@@ -25,6 +25,7 @@
   "rename": "Đổi tên",
   "delete": "Xóa",
   "textAndImages": "Văn bản và hình ảnh",
+  "textOnlyModel": "Chỉ hỗ trợ văn bản",
   "textOnly": "Chỉ hỗ trợ văn bản. Hãy cài bộ xử lý ảnh để gửi ảnh.",
   "modelRequired": "Cần cài đặt mô hình",
   "emptyChat": "Bắt đầu trò chuyện",

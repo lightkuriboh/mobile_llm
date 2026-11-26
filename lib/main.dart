@@ -505,6 +505,8 @@ class _HomeState extends State<_Home> {
                   app.files.has(model.weights)
                       ? (app.files.vision(model)
                             ? strings.textAndImages
+                            : model.projector == null
+                            ? strings.textOnlyModel
                             : strings.textOnly)
                       : strings.modelRequired,
                 ),

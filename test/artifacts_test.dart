@@ -77,6 +77,54 @@ void main() {
     },
   );
 
+  test(
+    'Qwen imports keep exact digests and independent vision capabilities',
+    () async {
+      final weights = qwen35.weights;
+      final alternate = weights.alternateImport!;
+      expect(weights.acceptsImport(weights.bytes, weights.sha), true);
+      expect(weights.acceptsImport(alternate.bytes, alternate.sha), true);
+      expect(weights.acceptsImport(alternate.bytes, weights.sha), false);
+
+      platform((call) async {
+        if (call.method == 'pick') return 'content://provider/qwen';
+        if (call.method == 'copy') {
+          final args = call.arguments as Map;
+          expect(args['alternateBytes'], alternate.bytes);
+          expect(args['alternateSha'], alternate.sha);
+          await File(args['destination'] as String).create();
+        }
+        return null;
+      });
+      await store.install(weights, download: false);
+      expect(store.has(weights), true);
+      expect(store.vision(qwen35), false);
+      await store.file(qwen35.projector!).create();
+      expect(store.vision(qwen35), true);
+      expect(store.vision(qwen3), false);
+      await expectLater(
+        store.install(qwen3.weights, download: true),
+        throwsA(problem(Problem.downloadFailed)),
+      );
+    },
+  );
+
+  test('prepares the older GGUF import without resizing the file', () async {
+    const model = Artifact('headers.gguf', 'primary', 8, null, (
+      bytes: 7,
+      sha: 'alternate',
+      tokenTypeOffset: 2,
+      preparedSha: 'prepared',
+    ));
+    final staged = await store.file(model).writeAsBytes([0, 1, 4, 0, 0, 0, 9]);
+    await store.prepareVerifiedImport(model, staged);
+    expect(await staged.readAsBytes(), [0, 1, 5, 0, 0, 0, 9]);
+    await expectLater(
+      store.prepareVerifiedImport(model, staged),
+      throwsA(problem(Problem.verificationFailed)),
+    );
+  });
+
   test('cancelled picker and low storage leave no installation', () async {
     final model = artifact();
     platform((call) async {

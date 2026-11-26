@@ -24,6 +24,12 @@ final class RunnerTests: XCTestCase {
       XCTAssertEqual(error as? ModelFiles.Transfer.Failure, .invalidFile)
     }
 
+    try ModelFiles.Transfer().copy(
+      source, to: destination, size: Int64(bytes.count) + 1, digest: "primary",
+      alternate: (Int64(bytes.count), digest), progress: { _ in }
+    )
+    XCTAssertEqual(try Data(contentsOf: destination), bytes)
+
     let cancelled = ModelFiles.Transfer()
     cancelled.cancel()
     XCTAssertThrowsError(try cancelled.copy(

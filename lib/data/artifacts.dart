@@ -1,8 +1,9 @@
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart';
+import 'package:flutter/foundation.dart' show ChangeNotifier, debugPrint;
 import 'package:flutter/services.dart';
 
 import '../application/app_problem.dart';
@@ -27,7 +28,12 @@ class ArtifactStore extends ChangeNotifier {
   bool _cancelled = false;
   File file(Artifact a) => File('${root.path}/${a.name}');
   bool has(Artifact a) => file(a).existsSync();
-  bool vision(ChatModel m) => m.isLiteRt || has(m.projector!);
+  bool vision(ChatModel model) =>
+      model.embeddedVision ||
+      switch (model.projector) {
+        final projector? => has(projector),
+        null => false,
+      };
   File _partial(Artifact a) => File('${file(a).path}.download');
   int partialBytes(Artifact a) => _partial(a).statSync().size;
 
@@ -45,8 +51,34 @@ class ArtifactStore extends ChangeNotifier {
     await channel.invokeMethod<void>('cancel');
   }
 
+  // Call only on a staged copy whose size and digest have been verified.
+  Future<void> prepareVerifiedImport(Artifact artifact, File staged) async {
+    final alternate = artifact.alternateImport;
+    if (alternate == null || await staged.length() != alternate.bytes) return;
+    final header = await staged.open(mode: FileMode.append);
+    try {
+      await header.setPosition(alternate.tokenTypeOffset);
+      final field = await header.read(4);
+      if (field.length != 4 ||
+          ByteData.sublistView(field).getUint32(0, Endian.little) != 4) {
+        throw const AppProblem(Problem.verificationFailed);
+      }
+      // GGUF UINT32 (4) and INT32 (5) encode these small positive token
+      // type values identically. Only the declared element type changes.
+      await header.setPosition(alternate.tokenTypeOffset);
+      await header.writeFrom(const [5, 0, 0, 0]);
+      await header.flush();
+    } finally {
+      await header.close();
+    }
+  }
+
   Future<void> install(Artifact a, {required bool download}) async {
     if (current != null || has(a)) return;
+    final url = a.url;
+    if (download && url == null) {
+      throw const AppProblem(Problem.downloadFailed);
+    }
     current = a;
     progress = 0;
     _cancelled = false;
@@ -67,7 +99,9 @@ class ArtifactStore extends ChangeNotifier {
         throw const AppProblem(Problem.notEnoughSpace);
       }
       if (download) {
-        if (offset != a.bytes) await _download(a, stage, offset);
+        if (offset != a.bytes) {
+          await _download(a, Uri.parse(url!), stage, offset);
+        }
         if (_cancelled) return;
         final length = await stage.length();
         if (_cancelled) return;
@@ -83,12 +117,18 @@ class ArtifactStore extends ChangeNotifier {
       } else {
         final uri = await channel.invokeMethod<String>('pick');
         if (uri == null || _cancelled) return;
+        final alternate = a.alternateImport;
         await channel.invokeMethod<void>('copy', {
           'uri': uri,
           'destination': stage.path,
           'sha': a.sha,
           'bytes': a.bytes,
+          if (alternate != null) ...{
+            'alternateBytes': alternate.bytes,
+            'alternateSha': alternate.sha,
+          },
         });
+        if (!_cancelled) await prepareVerifiedImport(a, stage);
       }
       if (!_cancelled) await stage.rename(file(a).path);
     } on Object catch (error) {
@@ -128,9 +168,9 @@ class ArtifactStore extends ChangeNotifier {
     }
   }
 
-  Future<void> _download(Artifact a, File stage, int offset) async {
+  Future<void> _download(Artifact a, Uri url, File stage, int offset) async {
     final client = _client = HttpClient()..autoUncompress = false;
-    final req = await client.getUrl(Uri.parse(a.url));
+    final req = await client.getUrl(url);
     if (offset > 0) req.headers.set('Range', 'bytes=$offset-');
     final response = await req.close();
     final resume =
