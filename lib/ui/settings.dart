@@ -5,15 +5,16 @@ import '../data/chat_store.dart';
 Future<Profile?> editProfile(
   BuildContext context,
   Profile initial,
-  String title,
-) => showDialog<Profile>(
+  String title, {
+  Profile defaults = const Profile(),
+}) => showDialog<Profile>(
   context: context,
-  builder: (_) => _Editor(initial, title),
+  builder: (_) => _Editor(initial, title, defaults),
 );
 
 class _Editor extends StatefulWidget {
-  const _Editor(this.profile, this.title);
-  final Profile profile;
+  const _Editor(this.profile, this.title, this.defaults);
+  final Profile profile, defaults;
   final String title;
   @override
   State<_Editor> createState() => _EditorState();
@@ -22,7 +23,7 @@ class _Editor extends StatefulWidget {
 class _EditorState extends State<_Editor> {
   final form = GlobalKey<FormState>();
   late final p = widget.profile;
-  late final fields = [
+  List<String> values(Profile p) => [
     p.prompt,
     '${p.temperature}',
     '${p.topP}',
@@ -30,7 +31,10 @@ class _EditorState extends State<_Editor> {
     '${p.window}',
     '${p.output}',
     p.seed?.toString() ?? '',
-  ].map((s) => TextEditingController(text: s)).toList();
+  ];
+  late final fields = values(p)
+      .map((s) => TextEditingController(text: s))
+      .toList();
   late String backend = p.backend;
   final names = [
     'System prompt',
@@ -90,6 +94,7 @@ class _EditorState extends State<_Editor> {
                 validator: (s) => validate(i, s ?? ''),
               ),
             DropdownButtonFormField(
+              key: ValueKey(backend),
               initialValue: backend,
               decoration: const InputDecoration(labelText: 'Compute backend'),
               items: [
@@ -103,6 +108,17 @@ class _EditorState extends State<_Editor> {
       ),
     ),
     actions: [
+      TextButton(
+        onPressed: () {
+          final defaults = widget.defaults;
+          final restored = values(defaults);
+          for (var i = 0; i < fields.length; i++) {
+            fields[i].text = restored[i];
+          }
+          setState(() => backend = defaults.backend);
+        },
+        child: const Text('Use defaults'),
+      ),
       TextButton(
         onPressed: () => Navigator.pop(context),
         child: const Text('Cancel'),

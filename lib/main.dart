@@ -296,7 +296,14 @@ class _HomeState extends State<_Home> {
   }
 
   Future<void> settings() async {
-    final value = await editProfile(context, profile, 'Chat settings');
+    final defaults = await db.defaults(model.id);
+    if (!mounted) return;
+    final value = await editProfile(
+      context,
+      profile,
+      'Chat settings',
+      defaults: defaults,
+    );
     if (value != null) {
       if (chat != null) await db.saveSettings(chat!, value);
       profile = value;
