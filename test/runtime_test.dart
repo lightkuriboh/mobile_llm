@@ -1,0 +1,196 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter_edge_ai/flutter_edge_ai.dart' as edge;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:mobile_llm_app/application/app_problem.dart';
+import 'package:mobile_llm_app/data/artifacts.dart';
+import 'package:mobile_llm_app/data/catalog.dart';
+import 'package:mobile_llm_app/data/chat_store.dart';
+import 'package:mobile_llm_app/inference/runtime.dart';
+
+class FakeSession implements edge.InferenceModelSession {
+  int stops = 0;
+  @override
+  Future<void> stopGeneration() async => stops++;
+  @override
+  Future<int> sizeInTokens(String text) async => text.length;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class FakeChat implements edge.InferenceChat {
+  @override
+  final FakeSession session = FakeSession();
+  final responses = StreamController<edge.ModelResponse>();
+  final started = Completer<void>();
+  List<edge.Message>? history;
+  edge.Message? query;
+  int closes = 0;
+  @override
+  Future<void> addQueryChunk(
+    edge.Message message, [
+    bool noTool = false,
+    bool prefix = false,
+  ]) async => query = message;
+  @override
+  Future<void> clearHistory({List<edge.Message>? replayHistory}) async =>
+      history = replayHistory;
+  @override
+  Stream<edge.ModelResponse> generateChatResponseAsync() {
+    started.complete();
+    return responses.stream;
+  }
+
+  @override
+  Future<void> close() async => closes++;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class FakeModel implements edge.InferenceModel {
+  final chats = <FakeChat>[];
+  Map<Symbol, dynamic>? settings;
+  int closes = 0;
+  @override
+  edge.PreferredBackend get activeBackend => edge.PreferredBackend.cpu;
+  @override
+  Future<void> close() async => closes++;
+  @override
+  dynamic noSuchMethod(Invocation invocation) {
+    if (invocation.memberName == #openChat) {
+      settings = invocation.namedArguments;
+      final chat = FakeChat();
+      chats.add(chat);
+      return Future<edge.InferenceChat>.value(chat);
+    }
+    return super.noSuchMethod(invocation);
+  }
+}
+
+Matcher problem(Problem code) =>
+    isA<AppProblem>().having((e) => e.code, 'code', code);
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late Directory root;
+  late ArtifactStore files;
+  late FakeModel engine;
+  late LocalRuntime runtime;
+  late List<(ChatModel, Profile, bool)> loads;
+  final model = catalog.first;
+  const profile = Profile(
+    prompt: 'Use Vietnamese',
+    window: 480,
+    output: 36,
+    seed: 7,
+  );
+
+  setUp(() async {
+    root = await Directory.systemTemp.createTemp('runtime-test');
+    files = ArtifactStore(root);
+    engine = FakeModel();
+    loads = [];
+    runtime = LocalRuntime(
+      files,
+      loadModel: (model, profile, vision) async {
+        loads.add((model, profile, vision));
+        return engine;
+      },
+    );
+  });
+  tearDown(() async {
+    await runtime.release();
+    files.dispose();
+    await root.delete(recursive: true);
+  });
+
+  test(
+    'rejects missing models and projectors without opening the native engine',
+    () async {
+      await expectLater(
+        runtime.answer(model, profile, [], 'Question', null),
+        emitsError(problem(Problem.installModelFirst)),
+      );
+      await files.file(model.weights).create();
+      await expectLater(
+        runtime.answer(model, profile, [], 'Question', 'photo.png'),
+        emitsError(problem(Problem.projectorRequired)),
+      );
+      await expectLater(
+        runtime.answer(
+          model,
+          profile,
+          [(question: 'Photo', image: 'photo.png', answer: 'Previous')],
+          'Question',
+          null,
+        ),
+        emitsError(problem(Problem.projectorRequired)),
+      );
+      expect(loads, isEmpty);
+    },
+  );
+
+  test('loads the model once, prunes older turns, replays image and passes sampler settings', () async {
+    await files.file(model.weights).create();
+    final photo = await files.file(model.projector!).writeAsBytes([1, 2, 3]);
+    final pending = runtime
+        .answer(
+          model,
+          profile,
+          [
+            (question: 'x' * 80, image: null, answer: 'y' * 80),
+            (question: 'Photo', image: photo.path, answer: 'Blue'),
+          ],
+          'Color?',
+          null,
+        )
+        .toList();
+    while (engine.chats.isEmpty) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    final chat = engine.chats.single;
+    await chat.started.future;
+    chat.responses.add(edge.TextResponse('Xanh'));
+    await chat.responses.close();
+    expect(await pending, ['Xanh']);
+    expect(loads, [(model, profile, true)]);
+    expect(engine.settings?[#randomSeed], 7);
+    expect(engine.settings?[#systemInstruction], profile.prompt);
+    expect(chat.history!.map((m) => m.text), ['Photo', 'Blue']);
+    expect(chat.history!.first.imageBytes, [1, 2, 3]);
+    expect(chat.query?.text, 'Color?');
+    expect(runtime.backend, 'cpu');
+    expect(chat.closes, 1);
+
+    final next = runtime
+        .answer(model, profile, [], 'What?', photo.path)
+        .toList();
+    while (engine.chats.length < 2) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    final nextChat = engine.chats.last;
+    await nextChat.started.future;
+    expect(nextChat.query?.imageBytes, [1, 2, 3]);
+    await runtime.stop();
+    nextChat.responses.add(edge.TextResponse('late'));
+    await nextChat.responses.close();
+    expect(await next, isEmpty);
+    expect(nextChat.session.stops, 1);
+    expect(loads, hasLength(1));
+  });
+
+  test(
+    'rejects an oversized prompt and releases failed model resources',
+    () async {
+      await files.file(model.weights).create();
+      await expectLater(
+        runtime.answer(model, profile, [], 'x' * 400, null),
+        emitsError(problem(Problem.promptTooLong)),
+      );
+      expect(engine.closes, 1);
+      expect(engine.chats.single.closes, 1);
+      expect(runtime.backend, isNull);
+    },
+  );
+}

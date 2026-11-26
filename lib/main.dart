@@ -43,6 +43,13 @@ void main() async {
   );
 }
 
+Future<XFile?> pickGalleryPhoto() => ImagePicker().pickImage(
+  source: ImageSource.gallery,
+  maxWidth: 1024,
+  maxHeight: 1024,
+  requestFullMetadata: false,
+);
+
 class PocketChat extends StatefulWidget {
   const PocketChat({
     super.key,
@@ -52,11 +59,13 @@ class PocketChat extends StatefulWidget {
     required this.runtime,
     this.initialLanguage = AppLanguage.device,
     required this.saveLanguage,
+    this.pickPhoto = pickGalleryPhoto,
   });
   final ChatStore db;
   final ArtifactStore files;
   final Directory root;
   final ChatRuntime runtime;
+  final Future<XFile?> Function() pickPhoto;
   final AppLanguage initialLanguage;
   final Future<void> Function(AppLanguage) saveLanguage;
 
@@ -242,12 +251,7 @@ class _HomeState extends State<_Home> {
       ) ??
       false;
   Future<void> photo() async {
-    final x = await ImagePicker().pickImage(
-      source: ImageSource.gallery,
-      maxWidth: 1024,
-      maxHeight: 1024,
-      requestFullMetadata: false,
-    );
+    final x = await app.pickPhoto();
     if (x == null) return;
     if (await x.length() > 24 * 1024 * 1024) {
       throw const AppProblem(Problem.imageTooLarge);

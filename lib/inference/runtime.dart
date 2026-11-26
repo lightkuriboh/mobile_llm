@@ -23,8 +23,17 @@ abstract interface class ChatRuntime {
   Future<void> release();
 }
 
+typedef ModelLoader = Future<edge.InferenceModel> Function(
+  ChatModel model,
+  Profile profile,
+  bool vision,
+);
+
 class LocalRuntime implements ChatRuntime {
-  LocalRuntime(this.files);
+  LocalRuntime(this.files, {ModelLoader? loadModel}) {
+    _loadModel = loadModel ?? _loadNativeModel;
+  }
+  late final ModelLoader _loadModel;
   final ArtifactStore files;
   edge.InferenceModel? _model;
   edge.InferenceChat? _chat;
@@ -40,6 +49,31 @@ class LocalRuntime implements ChatRuntime {
       ],
     );
     _initialized = true;
+  }
+
+  Future<edge.InferenceModel> _loadNativeModel(
+    ChatModel model,
+    Profile profile,
+    bool vision,
+  ) async {
+    await _init();
+    _projector = model.projector != null && vision
+        ? files.file(model.projector!).path
+        : null;
+    await edge.FlutterEdgeAi.installModel(
+      modelType: edge.ModelType.gemma4,
+      fileType: model.isLiteRt
+          ? edge.ModelFileType.litertlm
+          : edge.ModelFileType.gguf,
+    ).fromFile(files.file(model.weights).path).install();
+    return edge.FlutterEdgeAi.getActiveModel(
+      maxTokens: profile.window,
+      maxNumImages: vision ? 1 : null,
+      supportImage: vision,
+      preferredBackend: profile.backend == 'gpu'
+          ? edge.PreferredBackend.gpu
+          : edge.PreferredBackend.cpu,
+    );
   }
 
   @override
@@ -78,7 +112,6 @@ class LocalRuntime implements ChatRuntime {
     String? image,
   ) async* {
     _stopped = false;
-    await _init();
     final vision = files.vision(model);
     if (!files.has(model.weights)) {
       throw const AppProblem(Problem.installModelFirst);
@@ -90,23 +123,7 @@ class LocalRuntime implements ChatRuntime {
     try {
       if (_key != key) {
         await release();
-        _projector = model.projector != null && vision
-            ? files.file(model.projector!).path
-            : null;
-        await edge.FlutterEdgeAi.installModel(
-          modelType: edge.ModelType.gemma4,
-          fileType: model.isLiteRt
-              ? edge.ModelFileType.litertlm
-              : edge.ModelFileType.gguf,
-        ).fromFile(files.file(model.weights).path).install();
-        _model = await edge.FlutterEdgeAi.getActiveModel(
-          maxTokens: profile.window,
-          maxNumImages: vision ? 1 : null,
-          supportImage: vision,
-          preferredBackend: profile.backend == 'gpu'
-              ? edge.PreferredBackend.gpu
-              : edge.PreferredBackend.cpu,
-        );
+        _model = await _loadModel(model, profile, vision);
         _key = key;
       }
       if (_stopped) return;
