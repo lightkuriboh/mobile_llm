@@ -20,14 +20,31 @@ class Artifact {
 
 enum ModelFamily { gemma4, qwen3, qwen35 }
 
-enum ModelFormat { gguf, liteRtLm }
+enum InferenceEngine {
+  llamaCpp('llama.cpp'),
+  liteRtLm('LiteRT-LM'),
+  execuTorch('ExecuTorch');
+
+  const InferenceEngine(this.label);
+  final String label;
+}
+
+enum ModelFormat {
+  gguf(InferenceEngine.llamaCpp),
+  liteRtLm(InferenceEngine.liteRtLm),
+  pte(InferenceEngine.execuTorch);
+
+  const ModelFormat(this.engine);
+  final InferenceEngine engine;
+}
 
 class ChatModel {
   final String id, label;
   final ModelFamily family;
   final ModelFormat format;
   final Artifact weights;
-  final Artifact? projector;
+  final Artifact? projector, tokenizer;
+  InferenceEngine get engine => format.engine;
   final bool embeddedVision;
   final String? edition;
 
@@ -38,6 +55,7 @@ class ChatModel {
     required this.family,
     required this.format,
     this.projector,
+    this.tokenizer,
     this.embeddedVision = false,
     this.edition,
   });
@@ -137,6 +155,27 @@ const qwen3 = ChatModel(
   edition: 'Heretic',
 );
 
+const _execuTorchArtifacts =
+    'https://github.com/abdelaziz-mahdy/executorch_flutter_models/releases/download/v1.6.0';
+const qwen3ExecuTorch = ChatModel(
+  'qwen3_06b_executorch',
+  'Qwen3 0.6B · XNNPACK',
+  Artifact(
+    'qwen3_0.6b_xnnpack.pte',
+    '8d4f3113ec800accd35b72743c64a8de8343650f449dcd94a96c21ef838014b7',
+    492501248,
+    '$_execuTorchArtifacts/qwen3_0.6b_xnnpack.pte',
+  ),
+  family: ModelFamily.qwen3,
+  format: ModelFormat.pte,
+  tokenizer: Artifact(
+    'qwen3_0.6b_tokenizer.json',
+    'aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4',
+    11422654,
+    '$_execuTorchArtifacts/qwen3_0.6b_tokenizer.json',
+  ),
+);
+
 const catalog = [
   ChatModel(
     'e2bQ2',
@@ -192,4 +231,5 @@ const catalog = [
   ),
   qwen35,
   qwen3,
+  qwen3ExecuTorch,
 ];

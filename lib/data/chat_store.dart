@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:characters/characters.dart';
 import 'package:drift/drift.dart';
 
+import '../inference/metrics.dart';
+
 class Profile {
   final String prompt, backend;
   final double temperature, topP;
@@ -62,7 +64,7 @@ class ChatStore extends GeneratedDatabase {
   }
 
   @override
-  int get schemaVersion => 1;
+  int get schemaVersion => 2;
   @override
   Iterable<TableInfo<Table, Object?>> get allTables => const [];
   @override
@@ -82,6 +84,10 @@ class ChatStore extends GeneratedDatabase {
       );
       await customStatement('CREATE INDEX chat_turns ON turns(chat,id)');
       await customStatement('CREATE INDEX turn_attempts ON attempts(turn,id)');
+      await _createInferenceRuns();
+    },
+    onUpgrade: (_, from, to) async {
+      if (from < 2) await _createInferenceRuns();
     },
     beforeOpen: (_) async {
       await customStatement('PRAGMA foreign_keys = ON');
@@ -90,6 +96,72 @@ class ChatStore extends GeneratedDatabase {
       );
     },
   );
+  Future<void> _createInferenceRuns() => customStatement(
+    'CREATE TABLE inference_runs('
+    'attempt INTEGER PRIMARY KEY REFERENCES attempts(id) ON DELETE CASCADE, '
+    'started INTEGER NOT NULL, model TEXT NOT NULL, engine TEXT NOT NULL, '
+    'preferred_backend TEXT NOT NULL, backend TEXT, elapsed_ms REAL NOT NULL, '
+    'ttft_ms REAL, native_ttft_ms REAL, prefill_ms REAL, tokens_per_second REAL, '
+    'input_tokens INTEGER, output_tokens INTEGER)',
+  );
+
+  Future<void> finish(
+    int attempt,
+    String answer,
+    String status, {
+    String? error,
+    InferenceRun? run,
+  }) => transaction(() async {
+    final changed = await checkpoint(attempt, answer, status, error);
+    if (changed == 0 || run == null) return;
+    final metrics = run.metrics;
+    await customStatement(
+      'INSERT INTO inference_runs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      [
+        attempt,
+        run.startedAt.millisecondsSinceEpoch,
+        run.model,
+        run.engine,
+        run.preferredBackend,
+        metrics.backend,
+        run.elapsedMs,
+        run.ttftMs,
+        metrics.engineTtftMs,
+        metrics.prefillMs,
+        metrics.tokensPerSecond,
+        metrics.inputTokens,
+        metrics.outputTokens,
+      ],
+    );
+  });
+
+  Future<List<InferenceRun>> inferenceRuns() async {
+    final rows = await customSelect(
+      'SELECT r.*, a.status FROM inference_runs r '
+      'JOIN attempts a ON r.attempt = a.id ORDER BY r.started DESC, r.attempt DESC',
+    ).get();
+    return [
+      for (final row in rows)
+        InferenceRun(
+          model: row.read('model'),
+          engine: row.read('engine'),
+          preferredBackend: row.read('preferred_backend'),
+          startedAt: DateTime.fromMillisecondsSinceEpoch(row.read('started')),
+          status: row.read('status'),
+          elapsedMs: row.read('elapsed_ms'),
+          ttftMs: row.readNullable('ttft_ms'),
+          metrics: RuntimeMetrics(
+            backend: row.readNullable('backend'),
+            engineTtftMs: row.readNullable('native_ttft_ms'),
+            prefillMs: row.readNullable('prefill_ms'),
+            tokensPerSecond: row.readNullable('tokens_per_second'),
+            inputTokens: row.readNullable('input_tokens'),
+            outputTokens: row.readNullable('output_tokens'),
+          ),
+        ),
+    ];
+  }
+
   Future<List<QueryRow>> chats() =>
       customSelect('SELECT * FROM chats ORDER BY updated DESC,id DESC').get();
   Future<QueryRow> chatById(int id) => customSelect(
@@ -178,13 +250,18 @@ class ChatStore extends GeneratedDatabase {
     );
     return (id, attempt);
   });
-  Future<void> checkpoint(
+  Future<int> checkpoint(
     int id,
     String answer,
     String status, [
     String? error,
-  ]) => customStatement(
+  ]) => customUpdate(
     "UPDATE attempts SET answer=?,status=?,error=? WHERE id=? AND status='generating'",
-    [answer, status, error, id],
+    variables: [
+      Variable(answer),
+      Variable(status),
+      Variable<String>(error),
+      Variable(id),
+    ],
   );
 }

@@ -1,4 +1,45 @@
 {
+  "tokenizer": "Tokenizer",
+  "switchEngine": "Switch inference engine",
+  "inferenceStats": "Inference statistics",
+  "totalTime": "Total time (ms)",
+  "firstTextTime": "Time to first visible text (ms)",
+  "engineFirstToken": "Engine TTFT (ms)",
+  "prefill": "Prefill time (ms)",
+  "tokensPerSecond": "Tokens per second",
+  "inputTokens": "Input tokens",
+  "outputTokens": "Output tokens",
+  "statsAttempts": "Attempts",
+  "statsOverview": "Overall",
+  "statsByModel": "By model",
+  "statsByEngine": "By engine",
+  "statsByBackend": "By compute backend",
+  "noInferenceStats": "No inference statistics for this view.",
+  "statsComplete": "Completed",
+  "statsFailed": "Failed",
+  "requestedBackend": "Requested backend {backend}",
+  "completedRuns": "{count} completed runs",
+  "statsSummaryNote": "Completed runs only. A dash means the engine did not report the metric. Swipe to see more columns.",
+  "unavailableMetric": "Unavailable",
+  "statsMetric": "Metric",
+  "statsSamples": "Samples",
+  "statsMean": "Mean",
+  "statsStd": "Std. dev.",
+  "statsMedian": "Median",
+  "@requestedBackend": {
+    "placeholders": {
+      "backend": {
+        "type": "String"
+      }
+    }
+  },
+  "@completedRuns": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "verifyingDownload": "Verifying download…",
   "partialDownload": "{size} downloaded",
   "resumeDownload": "Resume download",

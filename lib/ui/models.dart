@@ -147,20 +147,17 @@ class ModelsView extends StatelessWidget {
                       m.label,
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
-                    Text(
-                      m.format == ModelFormat.liteRtLm
-                          ? strings.instructionTuned
-                          : [m.edition, 'GGUF'].nonNulls.join(' · '),
-                    ),
+                    Text([m.edition, m.engine.label].nonNulls.join(' · ')),
                     artifact(context, m.weights, strings.weights),
                     if (m.projector case final p?)
                       artifact(context, p, strings.imageProjector),
+                    if (m.tokenizer case final tokenizer?)
+                      artifact(context, tokenizer, strings.tokenizer),
                     Wrap(
                       spacing: 6,
                       children: [
                         FilledButton.tonal(
-                          onPressed:
-                              files.has(m.weights) && files.current == null
+                          onPressed: files.ready(m) && files.current == null
                               ? () => act(context, () => choose(m))
                               : null,
                           child: Text(strings.newChat),
@@ -175,6 +172,8 @@ class ModelsView extends StatelessWidget {
                               defaults,
                               strings.modelDefaults,
                               defaults: factoryProfile,
+                              execuTorch:
+                                  m.engine == InferenceEngine.execuTorch,
                             );
                             if (value != null) {
                               await db.saveDefaults(m.id, value);
@@ -185,7 +184,9 @@ class ModelsView extends StatelessWidget {
                         if (files.current == null &&
                             (files.has(m.weights) ||
                                 (m.projector != null &&
-                                    files.has(m.projector!))))
+                                    files.has(m.projector!)) ||
+                                (m.tokenizer != null &&
+                                    files.has(m.tokenizer!))))
                           IconButton(
                             tooltip: strings.removeModel,
                             onPressed: () => act(context, () => remove(m)),

@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import '../data/chat_store.dart';
 import '../data/catalog.dart';
 import '../inference/runtime.dart';
+import '../inference/metrics.dart';
 import 'app_problem.dart';
 
 class ConversationController extends ChangeNotifier {
@@ -33,6 +34,27 @@ class ConversationController extends ChangeNotifier {
     live = '';
     notifyListeners();
     int? attempt;
+    final startedAt = DateTime.now();
+    final elapsed = Stopwatch();
+    double? ttftMs;
+    InferenceRun? run(String status) {
+      if (!elapsed.isRunning) return null;
+      final source = runtime;
+      final metrics = status == 'complete' && source is MeasuredRuntime
+          ? (source as MeasuredRuntime).lastMetrics
+          : null;
+      return InferenceRun(
+        model: model.id,
+        engine: model.engine.name,
+        preferredBackend: profile.backend,
+        startedAt: startedAt,
+        status: status,
+        elapsedMs: elapsed.elapsedMicroseconds / 1000,
+        ttftMs: ttftMs,
+        metrics: metrics ?? const RuntimeMetrics(),
+      );
+    }
+
     try {
       final history = <int, Exchange>{};
       if (chat != null) {
@@ -60,6 +82,7 @@ class ConversationController extends ChangeNotifier {
       await onSaved(pair.$1);
       final timer = Stopwatch()..start();
       if (!stopping) {
+        elapsed.start();
         await for (final delta in runtime.answer(
           model,
           profile,
@@ -68,6 +91,8 @@ class ConversationController extends ChangeNotifier {
           image,
         )) {
           if (stopping) continue;
+          if (delta.trim().isNotEmpty)
+            ttftMs ??= elapsed.elapsedMicroseconds / 1000;
           live += delta;
           notifyListeners();
           if (timer.elapsedMilliseconds >= 500) {
@@ -79,15 +104,18 @@ class ConversationController extends ChangeNotifier {
       if (!stopping && live.trim().isEmpty) {
         throw const AppProblem(Problem.emptyAnswer);
       }
-      await store.checkpoint(attempt, live, stopping ? 'stopped' : 'complete');
+      final status = stopping ? 'stopped' : 'complete';
+      await store.finish(attempt, live, status, run: run(status));
     } catch (e) {
       if (attempt == null) rethrow;
       if (!stopping && e is! AppProblem) debugPrint(e.toString());
-      await store.checkpoint(
+      final status = stopping ? 'stopped' : 'failed';
+      await store.finish(
         attempt,
         live,
-        stopping ? 'stopped' : 'failed',
-        e is AppProblem && !stopping ? e.code.name : null,
+        status,
+        error: e is AppProblem && !stopping ? e.code.name : null,
+        run: run(status),
       );
     } finally {
       busy = false;

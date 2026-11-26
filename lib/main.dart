@@ -14,6 +14,8 @@ import 'application/app_problem.dart';
 import 'data/catalog.dart';
 import 'data/chat_store.dart';
 import 'inference/runtime.dart';
+import 'inference/engine_runtime.dart';
+import 'ui/inference_stats.dart';
 import 'l10n/app_localizations.dart';
 import 'ui/language.dart';
 import 'ui/localized_problem.dart';
@@ -39,7 +41,7 @@ void main() async {
       db: db,
       files: files,
       root: root,
-      runtime: LocalRuntime(files),
+      runtime: createNativeRuntime(files),
       initialLanguage:
           AppLanguage.values.asNameMap()[savedLanguage] ?? AppLanguage.device,
       saveLanguage: (value) => preferences.setString(languageKey, value.name),
@@ -157,8 +159,8 @@ class _HomeState extends State<_Home> {
       chats = await db.chats();
       if (chats.isNotEmpty) {
         await open(chats.first.read<int>('id'));
-      } else if (catalog.any((m) => app.files.has(m.weights))) {
-        await newChat(catalog.firstWhere((m) => app.files.has(m.weights)));
+      } else if (catalog.any((m) => app.files.ready(m))) {
+        await newChat(catalog.firstWhere((m) => app.files.ready(m)));
       }
     });
   }
@@ -358,6 +360,7 @@ class _HomeState extends State<_Home> {
       profile ?? defaults,
       strings.chatSettings,
       defaults: defaults,
+      execuTorch: model.engine == InferenceEngine.execuTorch,
     );
     if (value != null) {
       if (chat != null) await db.saveSettings(chat!, value);
@@ -408,12 +411,28 @@ class _HomeState extends State<_Home> {
   @override
   Widget build(BuildContext context) {
     final locked = busy || working || app.files.current != null;
+    final installed = tab == 0
+        ? catalog.where(app.files.ready).toList()
+        : const <ChatModel>[];
     return Scaffold(
       appBar: AppBar(
         title: Text(
           [strings.appName, strings.historyTab, strings.modelsTab][tab],
         ),
         actions: [
+          IconButton(
+            tooltip: strings.inferenceStats,
+            onPressed: locked
+                ? null
+                : () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => InferenceStatsView(store: db),
+                      ),
+                    );
+                  },
+            icon: const Icon(Icons.insights),
+          ),
           PopupMenuButton<AppLanguage>(
             tooltip: strings.language,
             icon: const Icon(Icons.language),
@@ -501,8 +520,22 @@ class _HomeState extends State<_Home> {
                 dense: true,
                 leading: const Icon(Icons.memory),
                 title: Text(model.label),
+                trailing: PopupMenuButton<ChatModel>(
+                  tooltip: strings.switchEngine,
+                  enabled: !locked && installed.isNotEmpty,
+                  onSelected: (selected) => guard(() => newChat(selected)),
+                  itemBuilder: (_) => [
+                    for (final candidate in installed)
+                      PopupMenuItem(
+                        value: candidate,
+                        child: Text(
+                          '${candidate.engine.label} · ${candidate.label}',
+                        ),
+                      ),
+                  ],
+                ),
                 subtitle: Text(
-                  app.files.has(model.weights)
+                  app.files.ready(model)
                       ? (app.files.vision(model)
                             ? strings.textAndImages
                             : model.projector == null
@@ -632,7 +665,7 @@ class _HomeState extends State<_Home> {
                       tooltip: busy ? strings.stop : strings.send,
                       onPressed: busy
                           ? (stopping ? null : stop)
-                          : (locked || !app.files.has(model.weights)
+                          : (locked || !app.files.ready(model)
                                 ? null
                                 : () => send()),
                       icon: Icon(busy ? Icons.stop : Icons.arrow_upward),

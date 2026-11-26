@@ -9,13 +9,15 @@ Future<Profile?> editProfile(
   Profile initial,
   String title, {
   Profile defaults = const Profile(),
+  bool execuTorch = false,
 }) => showDialog<Profile>(
   context: context,
-  builder: (_) => _Editor(initial, title, defaults),
+  builder: (_) => _Editor(initial, title, defaults, execuTorch),
 );
 
 class _Editor extends StatefulWidget {
-  const _Editor(this.profile, this.title, this.defaults);
+  const _Editor(this.profile, this.title, this.defaults, this.execuTorch);
+  final bool execuTorch;
   final Profile profile, defaults;
   final String title;
   @override
@@ -56,7 +58,7 @@ class _EditorState extends State<_Editor> {
     final n = i < 3 ? parseDecimal(s) : int.tryParse(s.trim());
     final bounds = [
       (0, 0),
-      (0, 2),
+      (0, widget.execuTorch ? 1 : 2),
       (0, 1),
       (1, 256),
       (1024, 16384),
@@ -92,25 +94,27 @@ class _EditorState extends State<_Editor> {
             mainAxisSize: MainAxisSize.min,
             children: [
               for (var i = 0; i < fields.length; i++)
-                TextFormField(
-                  controller: fields[i],
-                  decoration: InputDecoration(labelText: names[i]),
-                  maxLines: i == 0 ? 3 : 1,
-                  keyboardType: i == 0
-                      ? TextInputType.multiline
-                      : const TextInputType.numberWithOptions(decimal: true),
-                  validator: (s) => validate(i, s ?? ''),
+                if (!widget.execuTorch || const [0, 1, 4, 5].contains(i))
+                  TextFormField(
+                    controller: fields[i],
+                    decoration: InputDecoration(labelText: names[i]),
+                    maxLines: i == 0 ? 3 : 1,
+                    keyboardType: i == 0
+                        ? TextInputType.multiline
+                        : const TextInputType.numberWithOptions(decimal: true),
+                    validator: (s) => validate(i, s ?? ''),
+                  ),
+              if (!widget.execuTorch)
+                DropdownButtonFormField(
+                  key: ValueKey(backend),
+                  initialValue: backend,
+                  decoration: InputDecoration(labelText: strings.backend),
+                  items: [
+                    for (final b in ['cpu', 'gpu'])
+                      DropdownMenuItem(value: b, child: Text(b.toUpperCase())),
+                  ],
+                  onChanged: (b) => setState(() => backend = b!),
                 ),
-              DropdownButtonFormField(
-                key: ValueKey(backend),
-                initialValue: backend,
-                decoration: InputDecoration(labelText: strings.backend),
-                items: [
-                  for (final b in ['cpu', 'gpu'])
-                    DropdownMenuItem(value: b, child: Text(b.toUpperCase())),
-                ],
-                onChanged: (b) => setState(() => backend = b!),
-              ),
             ],
           ),
         ),
@@ -144,7 +148,7 @@ class _EditorState extends State<_Editor> {
                 window: int.parse(fields[4].text.trim()),
                 output: int.parse(fields[5].text.trim()),
                 seed: int.tryParse(fields[6].text.trim()),
-                backend: backend,
+                backend: widget.execuTorch ? 'cpu' : backend,
               ),
             );
           },

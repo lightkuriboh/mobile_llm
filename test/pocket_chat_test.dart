@@ -115,6 +115,48 @@ class Harness {
 }
 
 void main() {
+  testWidgets('opens the recorded attempts and groups inference results', (
+    tester,
+  ) async {
+    final h = Harness(tester)..installFixtureModel();
+    await h.mount();
+    await h.type('Statistics');
+    await h.icon('Send');
+    await h.icon('Inference statistics');
+    expect(find.text('Attempts'), findsOneWidget);
+    await h.label(catalog.first.label);
+    expect(find.text('Completed'), findsOneWidget);
+    expect(find.text('Time to first visible text (ms)'), findsOneWidget);
+    await h.label('Attempts');
+    await h.label('By engine');
+    expect(find.text('llama.cpp'), findsOneWidget);
+    expect(find.text('1 completed runs'), findsOneWidget);
+    expect(find.text('P95'), findsOneWidget);
+  });
+
+  testWidgets(
+    'the engine menu selects an installed model and keeps older chats',
+    (tester) async {
+      final h = Harness(tester)..installFixtureModel();
+      h.files.file(qwen3ExecuTorch.weights).createSync();
+      h.files.file(qwen3ExecuTorch.tokenizer!).createSync();
+      await h.mount();
+      await h.type('Gemma');
+      await h.icon('Send');
+      await h.icon('Switch inference engine');
+      await h.label('ExecuTorch · ${qwen3ExecuTorch.label}');
+      expect(find.text(qwen3ExecuTorch.label), findsOneWidget);
+      expect(find.text('Text only'), findsOneWidget);
+      await h.type('Qwen');
+      await h.icon('Send');
+      final chats = (await tester.runAsync(h.db.chats))!;
+      expect(chats.map((row) => row.read<String>('model')).toSet(), {
+        qwen3ExecuTorch.id,
+        catalog.first.id,
+      });
+    },
+  );
+
   testWidgets('the text-only Qwen model opens and sends without a projector', (
     tester,
   ) async {

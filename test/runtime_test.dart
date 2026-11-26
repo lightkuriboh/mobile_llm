@@ -12,6 +12,13 @@ import 'package:mobile_llm_app/inference/runtime.dart';
 class FakeSession implements edge.InferenceModelSession {
   int stops = 0;
   @override
+  edge.SessionMetrics getSessionMetrics() => edge.SessionMetrics(
+    inputTokens: 123,
+    outputTokens: 12,
+    timeToFirstTokenMs: 45,
+    tokensPerSecond: 18,
+  );
+  @override
   Future<void> stopGeneration() async => stops++;
   @override
   Future<int> sizeInTokens(String text) async => text.length;
@@ -159,6 +166,8 @@ void main() {
     expect(chat.history!.first.imageBytes, [1, 2, 3]);
     expect(chat.query?.text, 'Color?');
     expect(runtime.backend, 'cpu');
+    expect(runtime.lastMetrics?.inputTokens, 123);
+    expect(runtime.lastMetrics?.outputTokens, 12);
     expect(chat.closes, 1);
 
     final next = runtime

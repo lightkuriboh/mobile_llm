@@ -8,7 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:mobile_llm_app/data/artifacts.dart';
 import 'package:mobile_llm_app/data/catalog.dart';
 import 'package:mobile_llm_app/data/chat_store.dart';
-import 'package:mobile_llm_app/inference/runtime.dart';
+import 'package:mobile_llm_app/inference/engine_runtime.dart';
 import 'package:mobile_llm_app/l10n/app_localizations.dart';
 
 void main() async {
@@ -41,9 +41,9 @@ void main() async {
   }
 
   final store = ArtifactStore(modelRoot);
-  final runtime = LocalRuntime(store);
+  final runtime = createNativeRuntime(store);
   Future<void> qualify(ChatModel model) async {
-    for (final a in [model.weights, ?model.projector]) {
+    for (final a in [model.weights, ?model.projector, ?model.tokenizer]) {
       final file = store.file(a);
       final sha = (await sha256.bind(file.openRead()).first).toString();
       final size = await file.length();
@@ -74,7 +74,7 @@ void main() async {
       await record({
         'question': question,
         'answer': answer,
-        'backend': runtime.backend,
+        'backend': runtime.lastMetrics?.backend,
       });
       if (model.projector == null && !model.embeddedVision) {
         return;
@@ -94,7 +94,7 @@ void main() async {
         'question': question,
         'answer': answer,
         'elapsedMs': watch.elapsedMilliseconds,
-        'backend': runtime.backend,
+        'backend': runtime.lastMetrics?.backend,
       });
       await runtime.release();
       final follow = await runtime

@@ -15,11 +15,13 @@ dependencies:
   flutter_edge_ai: ^2.6.0
   flutter_edge_ai_llama: ^0.2.0
   llamadart_llama_cpp_flutter: 0.20.4
-  flutter_edge_ai_litertlm: ^1.21.3
+  flutter_edge_ai_litertlm: 1.21.3
+  litertlm_dart: 0.19.1+4
   crypto: ^3.0.0
   path_provider: ^2.1.0
   image_picker: ^1.2.0
   drift: ^2.30.0
+  executorch_flutter: 0.9.1
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -31,3 +33,6 @@ hooks:
   user_defines:
     llamadart:
       llamadart_native_runtimes: [llama_cpp]
+    executorch_dart:
+      llm: true
+      backends: [xnnpack]

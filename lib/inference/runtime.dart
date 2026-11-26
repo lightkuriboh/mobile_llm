@@ -1,13 +1,20 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_edge_ai/flutter_edge_ai.dart' as edge;
 import 'package:flutter_edge_ai_llama/flutter_edge_ai_llama.dart';
 import 'package:flutter_edge_ai_litertlm/flutter_edge_ai_litertlm.dart';
+// The pinned adapter exposes the conversation here for raw prefill counters.
+// ignore: implementation_imports
+import 'package:flutter_edge_ai_litertlm/src/adapter/ffi_inference_model.dart'
+    show FfiInferenceModelSession;
+import 'package:litertlm_dart/internal.dart' show conversationHandle;
 
 import '../application/app_problem.dart';
 import '../data/artifacts.dart';
 import '../data/catalog.dart';
 import '../data/chat_store.dart';
+import 'metrics.dart';
 
 typedef Exchange = ({String question, String? image, String answer});
 
@@ -29,7 +36,7 @@ typedef ModelLoader = Future<edge.InferenceModel> Function(
   bool vision,
 );
 
-class LocalRuntime implements ChatRuntime {
+class LocalRuntime implements ChatRuntime, MeasuredRuntime {
   LocalRuntime(this.files, {ModelLoader? loadModel}) {
     _loadModel = loadModel ?? _loadNativeModel;
   }
@@ -41,6 +48,8 @@ class LocalRuntime implements ChatRuntime {
   String? _projector;
   bool _stopped = false, _initialized = false;
   String? get backend => _model?.activeBackend?.name;
+  @override
+  RuntimeMetrics? lastMetrics;
   Future<void> _init() async {
     if (_initialized) return;
     await edge.FlutterEdgeAi.initialize(
@@ -70,6 +79,7 @@ class LocalRuntime implements ChatRuntime {
       fileType: switch (model.format) {
         ModelFormat.gguf => edge.ModelFileType.gguf,
         ModelFormat.liteRtLm => edge.ModelFileType.litertlm,
+        ModelFormat.pte => throw UnsupportedError(model.format.name),
       },
     ).fromFile(files.file(model.weights).path).install();
     return edge.FlutterEdgeAi.getActiveModel(
@@ -147,7 +157,8 @@ class LocalRuntime implements ChatRuntime {
     String? image,
   ) async* {
     _stopped = false;
-    if (!files.has(model.weights)) {
+    lastMetrics = null;
+    if (!files.ready(model)) {
       throw const AppProblem(Problem.installModelFirst);
     }
     if (image != null && !files.vision(model)) {
@@ -209,6 +220,37 @@ class LocalRuntime implements ChatRuntime {
       await for (final part in chat.generateChatResponseAsync()) {
         if (_stopped) break;
         if (part is edge.TextResponse) yield part.token;
+      }
+      if (!_stopped) {
+        edge.SessionMetrics? metrics;
+        double? prefillMs;
+        try {
+          final session = chat.session;
+          metrics = session.getSessionMetrics();
+          if (session is FfiInferenceModelSession) {
+            final prefill = conversationHandle(session.conversation)
+                .getNativeBenchmark()
+                ?.prefill
+                .lastOrNull;
+            if (prefill != null && prefill.tokensPerSecond > 0) {
+              prefillMs = prefill.tokens * 1000 / prefill.tokensPerSecond;
+            }
+          }
+        } catch (error) {
+          debugPrint('Engine metrics unavailable: ${error.runtimeType}');
+        }
+        lastMetrics = RuntimeMetrics(
+          backend: backend,
+          inputTokens: metrics != null && metrics.inputTokens > 0
+              ? metrics.inputTokens
+              : null,
+          outputTokens: metrics != null && metrics.outputTokens > 0
+              ? metrics.outputTokens
+              : null,
+          prefillMs: prefillMs,
+          engineTtftMs: metrics?.timeToFirstTokenMs,
+          tokensPerSecond: metrics?.tokensPerSecond,
+        );
       }
     } catch (_) {
       await release();

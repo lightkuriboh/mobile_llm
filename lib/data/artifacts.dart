@@ -28,6 +28,9 @@ class ArtifactStore extends ChangeNotifier {
   bool _cancelled = false;
   File file(Artifact a) => File('${root.path}/${a.name}');
   bool has(Artifact a) => file(a).existsSync();
+  bool ready(ChatModel model) =>
+      has(model.weights) && (model.tokenizer == null || has(model.tokenizer!));
+
   bool vision(ChatModel model) =>
       model.embeddedVision ||
       switch (model.projector) {
@@ -210,7 +213,20 @@ class ArtifactStore extends ChangeNotifier {
         catalog.any(
           (m) => m.id != model.id && m.projector == p && has(m.weights),
         );
-    for (final a in [model.weights, if (p != null && !shared) p]) {
+    final tokenizer = model.tokenizer;
+    final sharedTokenizer =
+        tokenizer != null &&
+        catalog.any(
+          (entry) =>
+              entry.id != model.id &&
+              entry.tokenizer == tokenizer &&
+              has(entry.weights),
+        );
+    for (final a in [
+      model.weights,
+      if (p != null && !shared) p,
+      if (tokenizer != null && !sharedTokenizer) tokenizer,
+    ]) {
       for (final suffix in ['', '.download', '.import']) {
         final item = File('${file(a).path}$suffix');
         if (await item.exists()) await item.delete();
