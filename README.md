@@ -4,6 +4,8 @@ Pocket Chat runs local text and image conversations with Gemma 4 and Qwen on And
 
 See the [Android operations guide](docs/operations.md) and [iOS operations guide](docs/ios-operations.md) for setup, configuration, and troubleshooting.
 
+Configure [Gemma 4 speculative decoding (MTP)](docs/operations.md#configure-gemma-4-speculative-decoding) on Android or iOS.
+
 ## Run on Android
 
 Use Flutter 3.47.4 or a compatible Dart 3.13 SDK, the Android SDK and an arm64 Android device or emulator running API 30 or later.

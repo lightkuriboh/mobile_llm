@@ -123,9 +123,13 @@ The **Inference statistics** button opens the local attempt log and views groupe
 
 CMake is required for the ExecuTorch native build hook. On Android, install a CMake version from SDK Manager. On macOS, install CMake on `PATH`. The first build downloads pinned native libraries. Model binaries remain outside Git.
 
-## Compare Gemma 4 speculative decoding
+## Configure Gemma 4 speculative decoding
 
-Pocket Chat offers **Speculative decoding (MTP)** for the pinned Gemma 4 E2B-IT and E4B-IT LiteRT-LM bundles. Both bundles include the drafter and can use the same verified import and download paths as before. The switch starts off. Enable it in **Models → Defaults** for new chats or in **Chat settings** for the current conversation. Changing the setting recreates the LiteRT model the next time you send. [Google Gemma 4 MTP guide](https://developers.google.com/edge/litert-lm/models/gemma-4)
+1. In **Models**, import or download **Gemma 4 E2B-IT · LiteRT** or **Gemma 4 E4B-IT · LiteRT**. The drafter is included in each bundle.
+2. For new chats, open **Defaults** on that model card, turn on **Speculative decoding (MTP)**, and tap **Save**.
+3. For an existing chat using that model, open **Chat settings**, turn on the same switch, and tap **Save**. The next message reloads the LiteRT model with your setting.
+
+MTP is off by default. The switch is available for these two LiteRT catalog entries. [Google Gemma 4 MTP guide](https://developers.google.com/edge/litert-lm/models/gemma-4)
 
 Compare runs on the same device using the same model, prompt, context, output limit and actual compute backend. Warm up both modes, then record several runs per mode. Open **Inference statistics**, select **By model** or **By compute backend**, and filter by **MTP requested on** or **MTP requested off**. Compare decode tokens per second separately from total latency. The filter records the app's request. Native draft acceptance counters are unavailable in this integration.
 

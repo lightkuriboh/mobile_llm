@@ -1,5 +1,7 @@
 # Pocket Chat on iOS
 
+For Gemma 4 E2B-IT or E4B-IT on LiteRT-LM, follow the [speculative decoding (MTP) setup](operations.md#configure-gemma-4-speculative-decoding).
+
 Pocket Chat uses the shared Flutter interface, SQLite history, model catalog and inference pipeline. The iOS runner adds the Files picker and excludes Application Support, including chat history, attachments and installed weights, from iCloud and computer backups. Imports verify the exact catalog file size and SHA-256. Files from cloud providers may need to download in the Files app first. Use **On My iPhone** for an offline import.
 
 ## Build and run
