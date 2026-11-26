@@ -45,7 +45,9 @@ class ChatModel {
   final Artifact weights;
   final Artifact? projector, tokenizer;
   InferenceEngine get engine => format.engine;
-  final bool embeddedVision;
+  final bool embeddedVision, supportsMtp;
+
+  bool? mtpRequest(bool requested) => supportsMtp ? requested : null;
   final String? edition;
 
   const ChatModel(
@@ -57,6 +59,7 @@ class ChatModel {
     this.projector,
     this.tokenizer,
     this.embeddedVision = false,
+    this.supportsMtp = false,
     this.edition,
   });
 }
@@ -202,6 +205,7 @@ const catalog = [
     family: ModelFamily.gemma4,
     format: ModelFormat.liteRtLm,
     embeddedVision: true,
+    supportsMtp: true,
   ),
   ChatModel(
     'e4bQ2',
@@ -228,6 +232,7 @@ const catalog = [
     family: ModelFamily.gemma4,
     format: ModelFormat.liteRtLm,
     embeddedVision: true,
+    supportsMtp: true,
   ),
   qwen35,
   qwen3,

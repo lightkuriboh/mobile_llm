@@ -22,6 +22,9 @@ void main() async {
   );
   const vietnamese = String.fromEnvironment('PROBE_LANGUAGE') == 'vi';
   const selection = String.fromEnvironment('PROBE_MODEL');
+  const mtp = bool.fromEnvironment('PROBE_MTP');
+  const backend = String.fromEnvironment('PROBE_BACKEND', defaultValue: 'cpu');
+  const textOnly = bool.fromEnvironment('PROBE_TEXT_ONLY');
   const installed = bool.fromEnvironment('PROBE_USE_INSTALLED_MODELS');
   final support = await getApplicationSupportDirectory();
   final root = Platform.isIOS
@@ -43,6 +46,9 @@ void main() async {
   final store = ArtifactStore(modelRoot);
   final runtime = createNativeRuntime(store);
   Future<void> qualify(ChatModel model) async {
+    if (mtp && !model.supportsMtp) {
+      throw StateError('Select a drafter-equipped model with PROBE_MODEL.');
+    }
     for (final a in [model.weights, ?model.projector, ?model.tokenizer]) {
       final file = store.file(a);
       final sha = (await sha256.bind(file.openRead()).first).toString();
@@ -58,25 +64,36 @@ void main() async {
       'model': model.id,
       'verified': true,
       'locale': strings.localeName,
+      'mtpRequested': model.mtpRequest(mtp),
+      'preferredBackend': backend,
     });
     final profile = Profile(
       output: 64,
+      backend: backend,
+      speculativeDecoding: mtp,
       temperature: 0,
       prompt: strings.defaultPrompt,
     );
-    if (selection.isNotEmpty) {
+    if (selection.isNotEmpty || textOnly) {
       final question = vietnamese
           ? 'Thủ đô của Việt Nam là gì? Trả lời ngắn gọn.'
           : 'What is the capital of Vietnam? Answer briefly.';
+      final watch = Stopwatch()..start();
       final answer = await runtime
           .answer(model, profile, [], question, null)
           .join();
+      final metrics = runtime.lastMetrics;
       await record({
         'question': question,
         'answer': answer,
-        'backend': runtime.lastMetrics?.backend,
+        'backend': metrics?.backend,
+        'elapsedMs': watch.elapsedMilliseconds,
+        'engineTtftMs': metrics?.engineTtftMs,
+        'tokensPerSecond': metrics?.tokensPerSecond,
+        'inputTokens': metrics?.inputTokens,
+        'outputTokens': metrics?.outputTokens,
       });
-      if (model.projector == null && !model.embeddedVision) {
+      if (textOnly || model.projector == null && !model.embeddedVision) {
         return;
       }
     }

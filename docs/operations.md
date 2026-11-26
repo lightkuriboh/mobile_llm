@@ -122,3 +122,11 @@ The **Inference statistics** button opens the local attempt log and views groupe
 - LiteRT-LM prefill duration comes from the latest native prefill token count and rate. A dash means a metric is unavailable. ExecuTorch's current streaming Dart API does not expose token counts or native timing, so its rows report app timing and XNNPACK as the actual backend.
 
 CMake is required for the ExecuTorch native build hook. On Android, install a CMake version from SDK Manager. On macOS, install CMake on `PATH`. The first build downloads pinned native libraries. Model binaries remain outside Git.
+
+## Compare Gemma 4 speculative decoding
+
+Pocket Chat offers **Speculative decoding (MTP)** for the pinned Gemma 4 E2B-IT and E4B-IT LiteRT-LM bundles. Both bundles include the drafter and can use the same verified import and download paths as before. The switch starts off. Enable it in **Models → Defaults** for new chats or in **Chat settings** for the current conversation. Changing the setting recreates the LiteRT model the next time you send. [Google Gemma 4 MTP guide](https://developers.google.com/edge/litert-lm/models/gemma-4)
+
+Compare runs on the same device using the same model, prompt, context, output limit and actual compute backend. Warm up both modes, then record several runs per mode. Open **Inference statistics**, select **By model** or **By compute backend**, and filter by **MTP requested on** or **MTP requested off**. Compare decode tokens per second separately from total latency. The filter records the app's request. Native draft acceptance counters are unavailable in this integration.
+
+For a native text smoke test, select `e2bLite` or `e4bLite` with `--dart-define=PROBE_MODEL=e2bLite` and add `--dart-define=PROBE_TEXT_ONLY=true`. Build once with `--dart-define=PROBE_MTP=false` and once with `--dart-define=PROBE_MTP=true`. Use `--dart-define=PROBE_BACKEND=gpu` on hardware that supports it. The probe reports the requested mode, actual backend, engine TTFT, decode rate and token counts when available.

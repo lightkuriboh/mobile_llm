@@ -10,6 +10,7 @@ class Profile {
   final double temperature, topP;
   final int topK, window, output;
   final int? seed;
+  final bool speculativeDecoding;
   const Profile({
     this.prompt = 'Answer clearly. Reply in the language the user uses unless asked otherwise. Describe what you can see in attached images.',
     this.temperature = 1,
@@ -19,6 +20,7 @@ class Profile {
     this.output = 256,
     this.backend = 'cpu',
     this.seed,
+    this.speculativeDecoding = false,
   });
   String encode() => jsonEncode({
     'prompt': prompt,
@@ -29,6 +31,7 @@ class Profile {
     'output': output,
     'backend': backend,
     'seed': seed,
+    'speculativeDecoding': speculativeDecoding,
   });
   factory Profile.decode(String raw) {
     final m = jsonDecode(raw);
@@ -41,6 +44,7 @@ class Profile {
       output: m['output'],
       backend: m['backend'],
       seed: m['seed'],
+      speculativeDecoding: m['speculativeDecoding'] == true,
     );
   }
 }
@@ -64,7 +68,7 @@ class ChatStore extends GeneratedDatabase {
   }
 
   @override
-  int get schemaVersion => 2;
+  int get schemaVersion => 3;
   @override
   Iterable<TableInfo<Table, Object?>> get allTables => const [];
   @override
@@ -87,7 +91,13 @@ class ChatStore extends GeneratedDatabase {
       await _createInferenceRuns();
     },
     onUpgrade: (_, from, to) async {
-      if (from < 2) await _createInferenceRuns();
+      if (from < 2) {
+        await _createInferenceRuns();
+      } else if (from < 3) {
+        await customStatement(
+          'ALTER TABLE inference_runs ADD COLUMN mtp_requested INTEGER',
+        );
+      }
     },
     beforeOpen: (_) async {
       await customStatement('PRAGMA foreign_keys = ON');
@@ -102,7 +112,7 @@ class ChatStore extends GeneratedDatabase {
     'started INTEGER NOT NULL, model TEXT NOT NULL, engine TEXT NOT NULL, '
     'preferred_backend TEXT NOT NULL, backend TEXT, elapsed_ms REAL NOT NULL, '
     'ttft_ms REAL, native_ttft_ms REAL, prefill_ms REAL, tokens_per_second REAL, '
-    'input_tokens INTEGER, output_tokens INTEGER)',
+    'input_tokens INTEGER, output_tokens INTEGER, mtp_requested INTEGER)',
   );
 
   Future<void> finish(
@@ -116,7 +126,7 @@ class ChatStore extends GeneratedDatabase {
     if (changed == 0 || run == null) return;
     final metrics = run.metrics;
     await customStatement(
-      'INSERT INTO inference_runs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      'INSERT INTO inference_runs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
       [
         attempt,
         run.startedAt.millisecondsSinceEpoch,
@@ -131,6 +141,11 @@ class ChatStore extends GeneratedDatabase {
         metrics.tokensPerSecond,
         metrics.inputTokens,
         metrics.outputTokens,
+        switch (run.mtpRequested) {
+          true => 1,
+          false => 0,
+          null => null,
+        },
       ],
     );
   });
@@ -150,6 +165,11 @@ class ChatStore extends GeneratedDatabase {
           status: row.read('status'),
           elapsedMs: row.read('elapsed_ms'),
           ttftMs: row.readNullable('ttft_ms'),
+          mtpRequested: switch (row.readNullable<int>('mtp_requested')) {
+            1 => true,
+            0 => false,
+            _ => null,
+          },
           metrics: RuntimeMetrics(
             backend: row.readNullable('backend'),
             engineTtftMs: row.readNullable('native_ttft_ms'),

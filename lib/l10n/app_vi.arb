@@ -1,4 +1,9 @@
 {
+  "mtpTitle": "Giải mã suy đoán (MTP)",
+  "mtpSettingHint": "Dùng mô hình dự đoán của Gemma. Tốc độ tùy vào thiết bị và câu lệnh.",
+  "mtpAllRuns": "Tất cả chế độ giải mã",
+  "mtpRequestedOn": "Yêu cầu bật MTP",
+  "mtpRequestedOff": "Yêu cầu tắt MTP",
   "tokenizer": "Bộ tách từ",
   "switchEngine": "Đổi công cụ suy luận",
   "inferenceStats": "Thống kê suy luận",

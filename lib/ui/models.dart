@@ -172,6 +172,7 @@ class ModelsView extends StatelessWidget {
                               defaults,
                               strings.modelDefaults,
                               defaults: factoryProfile,
+                              supportsMtp: m.supportsMtp,
                               execuTorch:
                                   m.engine == InferenceEngine.execuTorch,
                             );

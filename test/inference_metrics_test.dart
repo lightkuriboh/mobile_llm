@@ -12,6 +12,7 @@ InferenceRun sample({
   String engine = 'llamaCpp',
   String? backend = 'cpu',
   String status = 'complete',
+  bool? mtp,
 }) => InferenceRun(
   model: model,
   engine: engine,
@@ -20,6 +21,7 @@ InferenceRun sample({
   status: status,
   elapsedMs: 300,
   ttftMs: 60,
+  mtpRequested: mtp,
   metrics: RuntimeMetrics(
     backend: backend,
     inputTokens: 100,
@@ -91,6 +93,68 @@ void main() {
       expect(stored.metrics.prefillMs, 15.5);
       await store.deleteChat(chat);
       expect(await store.inferenceRuns(), isEmpty);
+    },
+  );
+
+  test(
+    'preserves older version 2 statistics and records requested MTP modes',
+    () async {
+      final folder = await Directory.systemTemp.createTemp('mtp_migration');
+      addTearDown(() => folder.delete(recursive: true));
+      final file = File('${folder.path}/chat.sqlite');
+      final old = ChatStore(NativeDatabase(file));
+      final (chat, attempt) = await old.begin(
+        null,
+        'e2bLite',
+        const Profile(),
+        'Before',
+        null,
+      );
+      await old.finish(
+        attempt,
+        'Old reply',
+        'complete',
+        run: sample(model: 'e2bLite'),
+      );
+      await old.customStatement(
+        'ALTER TABLE inference_runs DROP COLUMN mtp_requested',
+      );
+      await old.customStatement('PRAGMA user_version = 2');
+      await old.close();
+
+      final upgraded = ChatStore(NativeDatabase(file));
+      addTearDown(upgraded.close);
+      for (final enabled in [false, true]) {
+        final (_, next) = await upgraded.begin(
+          chat,
+          'e2bLite',
+          const Profile(),
+          'Prompt',
+          null,
+        );
+        await upgraded.finish(
+          next,
+          'Reply',
+          'complete',
+          run: sample(model: 'e2bLite', mtp: enabled),
+        );
+      }
+      final runs = await upgraded.inferenceRuns();
+      expect(runs.map((run) => run.mtpRequested), [true, false, null]);
+      expect(runs.where(MtpFilter.enabled.includes).length, 1);
+      expect(runs.where(MtpFilter.disabled.includes).length, 1);
+      expect(runs.where(MtpFilter.all.includes).length, 3);
+      expect(
+        Profile.decode(const Profile(speculativeDecoding: true).encode())
+            .speculativeDecoding,
+        true,
+      );
+      expect(
+        Profile.decode(
+          '{"prompt":"","temperature":1,"topP":0.95,"topK":64,"window":2048,"output":256,"backend":"cpu"}',
+        ).speculativeDecoding,
+        false,
+      );
     },
   );
 

@@ -112,6 +112,38 @@ void main() {
     await root.delete(recursive: true);
   });
 
+  test(
+    'switching MTP recreates the LiteRT model and reuses matching settings',
+    () async {
+      final lite = catalog.firstWhere((entry) => entry.id == 'e2bLite');
+      await files.file(lite.weights).create();
+      const on = Profile(speculativeDecoding: true);
+      const off = Profile();
+      expect(lite.mtpRequest(true), true);
+      expect(lite.mtpRequest(false), false);
+      expect(model.mtpRequest(true), isNull);
+
+      for (final (i, settings) in [off, on, on, off].indexed) {
+        final pending = runtime
+            .answer(lite, settings, [], 'Question', null)
+            .join();
+        while (engine.chats.length <= i) {
+          await Future<void>.delayed(Duration.zero);
+        }
+        final chat = engine.chats.last;
+        await chat.started.future;
+        chat.responses.add(edge.TextResponse('Answer'));
+        await chat.responses.close();
+        expect(await pending, 'Answer');
+      }
+      expect(loads.map((load) => load.$2.speculativeDecoding), [
+        false,
+        true,
+        false,
+      ]);
+    },
+  );
+
   test('requires a projector only for current or retained images', () async {
     await expectLater(
       runtime.answer(model, profile, [], 'Question', null),

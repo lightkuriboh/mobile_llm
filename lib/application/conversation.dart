@@ -47,6 +47,7 @@ class ConversationController extends ChangeNotifier {
         model: model.id,
         engine: model.engine.name,
         preferredBackend: profile.backend,
+        mtpRequested: model.mtpRequest(profile.speculativeDecoding),
         startedAt: startedAt,
         status: status,
         elapsedMs: elapsed.elapsedMicroseconds / 1000,

@@ -17,6 +17,7 @@ class InferenceStatsView extends StatefulWidget {
 class _InferenceStatsViewState extends State<InferenceStatsView> {
   late final runs = widget.store.inferenceRuns();
   StatsGroup? group;
+  MtpFilter mtpFilter = MtpFilter.all;
 
   String modelLabel(String id) =>
       catalog.where((model) => model.id == id).firstOrNull?.label ?? id;
@@ -46,6 +47,12 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
       StatsGroup.backend => strings.statsByBackend,
     };
 
+    String mtpLabel(MtpFilter mode) => switch (mode) {
+      MtpFilter.all => strings.mtpAllRuns,
+      MtpFilter.enabled => strings.mtpRequestedOn,
+      MtpFilter.disabled => strings.mtpRequestedOff,
+    };
+
     return Scaffold(
       appBar: AppBar(title: Text(strings.inferenceStats)),
       body: FutureBuilder(
@@ -57,7 +64,7 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
           if (!snapshot.hasData) {
             return const Center(child: CircularProgressIndicator());
           }
-          final data = snapshot.requireData;
+          final data = snapshot.requireData.where(mtpFilter.includes).toList();
           final selectedGroup = group;
           final groups = selectedGroup?.group(data);
           return Column(
@@ -77,6 +84,21 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
                   ],
                 ),
               ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: DropdownButton<MtpFilter>(
+                  value: mtpFilter,
+                  isExpanded: true,
+                  onChanged: (value) => setState(() => mtpFilter = value!),
+                  items: [
+                    for (final value in MtpFilter.values)
+                      DropdownMenuItem(
+                        value: value,
+                        child: Text(mtpLabel(value)),
+                      ),
+                  ],
+                ),
+              ),
               Expanded(
                 child: data.isEmpty || groups?.isEmpty == true
                     ? Center(child: Text(strings.noInferenceStats))
@@ -92,6 +114,12 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
                                 engineLabel(run.engine),
                                 run.metrics.backend?.toUpperCase() ??
                                     strings.unavailableMetric,
+                                if (run.mtpRequested case final enabled?)
+                                  mtpLabel(
+                                    enabled
+                                        ? MtpFilter.enabled
+                                        : MtpFilter.disabled,
+                                  ),
                                 date.format(run.startedAt),
                               ].join(' · '),
                             ),

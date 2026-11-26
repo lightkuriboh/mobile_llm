@@ -1,4 +1,9 @@
 {
+  "mtpTitle": "Speculative decoding (MTP)",
+  "mtpSettingHint": "Uses the Gemma drafter. Speed varies by device and prompt.",
+  "mtpAllRuns": "All decoding modes",
+  "mtpRequestedOn": "MTP requested on",
+  "mtpRequestedOff": "MTP requested off",
   "tokenizer": "Tokenizer",
   "switchEngine": "Switch inference engine",
   "inferenceStats": "Inference statistics",

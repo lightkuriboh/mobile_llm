@@ -28,6 +28,7 @@ class InferenceRun {
     required this.status,
     required this.elapsedMs,
     this.ttftMs,
+    this.mtpRequested,
     this.metrics = const RuntimeMetrics(),
   });
 
@@ -35,6 +36,7 @@ class InferenceRun {
   final DateTime startedAt;
   final double elapsedMs;
   final double? ttftMs;
+  final bool? mtpRequested;
   final RuntimeMetrics metrics;
 }
 
@@ -103,6 +105,18 @@ class MetricSummary {
       percentile(.95),
     );
   }
+}
+
+enum MtpFilter {
+  all,
+  enabled,
+  disabled;
+
+  bool includes(InferenceRun run) => switch (this) {
+    all => true,
+    enabled => run.mtpRequested == true,
+    disabled => run.mtpRequested == false,
+  };
 }
 
 enum StatsGroup {

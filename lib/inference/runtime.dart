@@ -44,7 +44,7 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
   final ArtifactStore files;
   edge.InferenceModel? _model;
   edge.InferenceChat? _chat;
-  ({String model, int window, String backend, bool vision})? _key;
+  ({String model, int window, String backend, bool vision, bool? mtp})? _key;
   String? _projector;
   bool _stopped = false, _initialized = false;
   String? get backend => _model?.activeBackend?.name;
@@ -86,6 +86,7 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
       maxTokens: profile.window,
       maxNumImages: vision ? 1 : null,
       supportImage: vision,
+      enableSpeculativeDecoding: model.mtpRequest(profile.speculativeDecoding),
       preferredBackend: profile.backend == 'gpu'
           ? edge.PreferredBackend.gpu
           : edge.PreferredBackend.cpu,
@@ -129,6 +130,7 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
       window: profile.window,
       backend: profile.backend,
       vision: vision,
+      mtp: model.mtpRequest(profile.speculativeDecoding),
     );
     if (_key != key) {
       await release();

@@ -33,6 +33,7 @@ void main() {
       );
       await tester.tap(find.text('Edit'));
       await tester.pumpAndSettle();
+      expect(find.byType(SwitchListTile), findsNothing);
       await tester.tap(find.text('Use defaults'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Save'));
@@ -57,6 +58,7 @@ void main() {
                     context,
                     const Profile(),
                     'Cài đặt',
+                    supportsMtp: true,
                   );
                 },
                 child: const Text('Mở'),
@@ -71,10 +73,16 @@ void main() {
       expect(find.text('Nhiệt độ'), findsOneWidget);
       await tester.enterText(fields.at(0), 'Hãy trả lời bằng tiếng Việt.');
       await tester.enterText(fields.at(1), '0,65');
+      final mtp = find.widgetWithText(SwitchListTile, 'Giải mã suy đoán (MTP)');
+      await tester.ensureVisible(mtp);
+      expect(tester.widget<SwitchListTile>(mtp).value, false);
+      await tester.tap(mtp);
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Lưu'));
       await tester.pumpAndSettle();
       expect(result?.prompt, 'Hãy trả lời bằng tiếng Việt.');
       expect(result?.temperature, 0.65);
+      expect(result?.speculativeDecoding, true);
     },
   );
 }

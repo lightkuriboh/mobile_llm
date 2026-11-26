@@ -361,6 +361,7 @@ class _HomeState extends State<_Home> {
       strings.chatSettings,
       defaults: defaults,
       execuTorch: model.engine == InferenceEngine.execuTorch,
+      supportsMtp: model.supportsMtp,
     );
     if (value != null) {
       if (chat != null) await db.saveSettings(chat!, value);

@@ -10,14 +10,21 @@ Future<Profile?> editProfile(
   String title, {
   Profile defaults = const Profile(),
   bool execuTorch = false,
+  bool supportsMtp = false,
 }) => showDialog<Profile>(
   context: context,
-  builder: (_) => _Editor(initial, title, defaults, execuTorch),
+  builder: (_) => _Editor(initial, title, defaults, execuTorch, supportsMtp),
 );
 
 class _Editor extends StatefulWidget {
-  const _Editor(this.profile, this.title, this.defaults, this.execuTorch);
-  final bool execuTorch;
+  const _Editor(
+    this.profile,
+    this.title,
+    this.defaults,
+    this.execuTorch,
+    this.supportsMtp,
+  );
+  final bool execuTorch, supportsMtp;
   final Profile profile, defaults;
   final String title;
   @override
@@ -42,6 +49,7 @@ class _EditorState extends State<_Editor> {
       .map((s) => TextEditingController(text: s))
       .toList();
   late String backend = p.backend;
+  late bool speculativeDecoding = p.speculativeDecoding;
 
   double? parseDecimal(String value) =>
       double.tryParse(value.trim().replaceAll(',', '.'));
@@ -104,6 +112,15 @@ class _EditorState extends State<_Editor> {
                         : const TextInputType.numberWithOptions(decimal: true),
                     validator: (s) => validate(i, s ?? ''),
                   ),
+              if (widget.supportsMtp)
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(strings.mtpTitle),
+                  subtitle: Text(strings.mtpSettingHint),
+                  value: speculativeDecoding,
+                  onChanged: (enabled) =>
+                      setState(() => speculativeDecoding = enabled),
+                ),
               if (!widget.execuTorch)
                 DropdownButtonFormField(
                   key: ValueKey(backend),
@@ -127,7 +144,10 @@ class _EditorState extends State<_Editor> {
             for (var i = 0; i < fields.length; i++) {
               fields[i].text = restored[i];
             }
-            setState(() => backend = defaults.backend);
+            setState(() {
+              backend = defaults.backend;
+              speculativeDecoding = defaults.speculativeDecoding;
+            });
           },
           child: Text(strings.useDefaults),
         ),
@@ -149,6 +169,7 @@ class _EditorState extends State<_Editor> {
                 output: int.parse(fields[5].text.trim()),
                 seed: int.tryParse(fields[6].text.trim()),
                 backend: widget.execuTorch ? 'cpu' : backend,
+                speculativeDecoding: widget.supportsMtp && speculativeDecoding,
               ),
             );
           },
