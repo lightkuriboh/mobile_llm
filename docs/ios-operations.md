@@ -47,3 +47,7 @@ xcrun simctl get_app_container <simulator-id> dev.localchat.mobileLlmApp data
 ```
 
 In the reported container, put the exact E2B Q2 catalog weights and projector in `Library/Application Support/models` and put `test/fixtures/1.png` and `test/fixtures/2.png` in `Library/Application Support/qualification`. Launch `dev.localchat.mobileLlmApp` with `xcrun simctl launch <simulator-id> dev.localchat.mobileLlmApp`. Read `results.jsonl` from the qualification directory for the image answers and the follow-ups after reopening the runtime. Omit the language define for English.
+
+### Simulator results
+
+On 26 November 2026, the iPhone 16 Pro simulator on iOS 18.4 launched the app and passed the native import regression test for a matching digest, a wrong digest and cancellation. The E2B Q2 CPU probe verified both model files and produced Vietnamese answers to both images and both restored follow-ups. The first image was described correctly. For the swapped image, the model reported the correct colors but called the circle a sphere and incorrectly associated the fixture with Japan's flag. The two first replies took 34.4 seconds and 15.6 seconds, including model loading. The unsigned iPhone release also built. Physical-device inference and LiteRT-LM model runs still need qualification.
