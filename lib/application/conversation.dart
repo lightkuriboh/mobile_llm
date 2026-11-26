@@ -43,12 +43,13 @@ class ConversationController extends ChangeNotifier {
         for (final row in await store.turns(chat)) {
           final id = row.read<int>('id');
           if (id == retryTurn) break;
-          if (row.read('status') == 'complete')
+          if (row.read('status') == 'complete') {
             history[id] = (
               question: row.read('question'),
               image: row.readNullable('image'),
               answer: row.read('answer'),
             );
+          }
         }
       }
       final pair = await store.begin(
@@ -79,8 +80,9 @@ class ConversationController extends ChangeNotifier {
           }
         }
       }
-      if (!stopping && live.trim().isEmpty)
+      if (!stopping && live.trim().isEmpty) {
         throw StateError('The model returned an empty answer.');
+      }
       await store.checkpoint(attempt, live, stopping ? 'stopped' : 'complete');
     } catch (e) {
       if (attempt == null) rethrow;

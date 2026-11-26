@@ -57,8 +57,9 @@ void main() {
     await send();
     final received = Completer<void>();
     controller.addListener(() {
-      if (controller.live == 'first' && !received.isCompleted)
+      if (controller.live == 'first' && !received.isCompleted) {
         received.complete();
+      }
     });
     runtime.responses.add('first');
     await received.future;
