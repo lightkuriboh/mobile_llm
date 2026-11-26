@@ -96,3 +96,7 @@ Run the same chat and storage fixtures in the web worker and native clients. Mai
 | Which PWA and voice modes are supportable? | E | Named browser/device/OS, durable offline reload, matching model export, local audio availability and correct answers |
 
 The practical start is **A1–A3 on E2B Q2_K_P**, followed immediately by E4B Q2_K_P. Those results settle the largest release uncertainty and give the remaining milestones a real device and artifact baseline.
+
+### Engine expansion after ExecuTorch
+
+For native MLC LLM, pin MLC/TVM revisions and generate the model-specific iOS and Android libraries with `mlc_llm package`. Start with one small text export and verify each generated binding on device. Store the MLC shard manifest and tokenizer as a verified model package. The same package must work via both download and sideload before the engine appears in the picker. Report the MLC engine's token and timing counters where available. [MLC native packaging](https://llm.mlc.ai/docs/compilation/package_libraries_and_weights.html)

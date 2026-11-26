@@ -104,3 +104,21 @@ Use Python 3.9 or newer for the coverage checker. Flutter writes the raw report 
 | File verification fails or image attachment is disabled | Match the exact catalog weights and corresponding E2B or E4B projector. Check the source is complete, then retry the import. |
 | Model fails to open or the process exits | Try CPU, a smaller context window and E2B Q2. Check storage and capture relevant output from `adb logcat -d -s flutter AndroidRuntime`. Only share logs after reviewing them for sensitive data. |
 | Old chats open but Send is disabled | Reinstall the former model variant from **Models** to continue that conversation. |
+
+## Switch engines and review inference statistics
+
+Open the engine menu beside the current model in Chat. It lists installed, ready model variants with their engines. Choosing a variant opens a new chat. Use the sliders in that chat to set the model's supported parameters.
+
+| Engine | Files and acquisition |
+| --- | --- |
+| llama.cpp | Import approved GGUF files. Catalog entries with pinned download sources also offer Download. Install the matching projector for vision-enabled GGUF models. |
+| LiteRT-LM | Import or download the catalog's compatible `.litertlm` bundle. |
+| ExecuTorch | Install both the Qwen3 0.6B XNNPACK `.pte` weights and its tokenizer JSON from Models. Each has an Import and Download action. Both files are verified against the published manifest. This export runs text on the CPU and supports temperature, context, output length and prompt settings. |
+
+The **Inference statistics** button opens the local attempt log and views grouped by model, engine and actual compute backend. Completed attempts feed the aggregate views. Each metric uses its own count of available samples. Standard deviation is the population standard deviation. Median, P90 and P95 use linear interpolation. Deleting a chat deletes its attempt statistics with it.
+
+- Total time and time to first visible text use an app stopwatch. They include runtime setup or model loading when needed.
+- Engine TTFT, token counts and tokens per second come from the runtime when reported. Engines may define decode throughput differently.
+- LiteRT-LM prefill duration comes from the latest native prefill token count and rate. A dash means a metric is unavailable. ExecuTorch's current streaming Dart API does not expose token counts or native timing, so its rows report app timing and XNNPACK as the actual backend.
+
+CMake is required for the ExecuTorch native build hook. On Android, install a CMake version from SDK Manager. On macOS, install CMake on `PATH`. The first build downloads pinned native libraries. Model binaries remain outside Git.
