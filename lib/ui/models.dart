@@ -36,38 +36,74 @@ class ModelsView extends StatelessWidget {
   Widget artifact(BuildContext context, Artifact a, String label) {
     final strings = AppLocalizations.of(context);
     final ready = files.has(a);
-    final size = NumberFormat(
-      '0.00',
-      strings.localeName,
-    ).format(a.bytes / 1073741824);
+    final partial = files.partialBytes(a);
+    final enabled = files.current == null;
+    final decimal = NumberFormat('0.00', strings.localeName);
+    final size = '${decimal.format(a.bytes / 1073741824)} GiB';
+    final downloaded = partial >= 1073741824
+        ? '${decimal.format(partial / 1073741824)} GiB'
+        : '${decimal.format(partial / 1048576)} MiB';
     return ListTile(
       contentPadding: EdgeInsets.zero,
       title: Text(label),
-      subtitle: Text('$size GiB${ready ? " · ${strings.installed}" : ""}'),
-      trailing: ready
-          ? const Icon(Icons.check_circle_outline)
-          : Wrap(
-              children: [
-                IconButton(
-                  tooltip: strings.importArtifact(label.toLowerCase()),
-                  icon: const Icon(Icons.folder_open_outlined),
-                  onPressed: files.current == null
-                      ? () => act(
-                          context,
-                          () => files.install(a, download: false),
-                        )
-                      : null,
-                ),
-                IconButton(
-                  tooltip: strings.downloadArtifact(label.toLowerCase()),
-                  icon: const Icon(Icons.download_outlined),
-                  onPressed: files.current == null
-                      ? () =>
-                            act(context, () => files.install(a, download: true))
-                      : null,
-                ),
-              ],
+      subtitle: Text(
+        [
+          size,
+          if (ready) strings.installed,
+          if (partial > 0) strings.partialDownload(downloaded),
+        ].join(' · '),
+      ),
+      trailing: Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          if (ready)
+            const Icon(Icons.check_circle_outline)
+          else ...[
+            IconButton(
+              tooltip: strings.importArtifact(label.toLowerCase()),
+              icon: const Icon(Icons.folder_open_outlined),
+              onPressed: enabled
+                  ? () => act(context, () => files.install(a, download: false))
+                  : null,
             ),
+            IconButton(
+              tooltip: partial > 0
+                  ? strings.resumeDownload
+                  : strings.downloadArtifact(label.toLowerCase()),
+              icon: const Icon(Icons.download_outlined),
+              onPressed: enabled
+                  ? () => act(context, () => files.install(a, download: true))
+                  : null,
+            ),
+          ],
+          if (partial > 0)
+            IconButton(
+              tooltip: strings.discardDownload,
+              icon: const Icon(Icons.delete_outline),
+              onPressed: enabled
+                  ? () => act(context, () async {
+                      final confirmed = await showDialog<bool>(
+                        context: context,
+                        builder: (dialog) => AlertDialog(
+                          title: Text(strings.discardDownloadConfirm),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(dialog, false),
+                              child: Text(strings.cancel),
+                            ),
+                            FilledButton(
+                              onPressed: () => Navigator.pop(dialog, true),
+                              child: Text(strings.discardDownload),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirmed == true) files.discardPartial(a);
+                    })
+                  : null,
+            ),
+        ],
+      ),
     );
   }
 
@@ -87,7 +123,10 @@ class ModelsView extends StatelessWidget {
                 child: Column(
                   children: [
                     Text(a.name),
-                    LinearProgressIndicator(value: files.progress),
+                    if (files.verifying) Text(strings.verifyingDownload),
+                    LinearProgressIndicator(
+                      value: files.verifying ? null : files.progress,
+                    ),
                     TextButton(
                       onPressed: () => act(context, files.cancel),
                       child: Text(strings.cancelTransfer),

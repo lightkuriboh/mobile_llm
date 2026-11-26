@@ -1,4 +1,10 @@
 {
+  "verifyingDownload": "Verifying download…",
+  "partialDownload": "{size} downloaded",
+  "resumeDownload": "Resume download",
+  "discardDownload": "Discard download",
+  "discardDownloadConfirm": "Discard the downloaded portion of this file?",
+  "@partialDownload": {"placeholders": {"size": {"type": "String"}}},
   "@@locale": "en",
   "appName": "Pocket Chat",
   "chatTab": "Chat",

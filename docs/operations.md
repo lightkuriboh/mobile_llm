@@ -62,6 +62,8 @@ The current release build uses the local debug signing key. Production distribut
 
 The model catalog lives in [catalog.dart](../lib/data/catalog.dart). Provider setup lives in [runtime.dart](../lib/inference/runtime.dart). Model binaries belong outside Git. Removing a model in the app reclaims its installed artifacts when no other installed variant uses them. The transcript and its attachments stay in History.
 
+Cancelling a download keeps its staged bytes. **Models** shows the downloaded size and offers **Resume download** and **Discard download** for each staged file. Cancelling during verification keeps the staged bytes for the next verification attempt.
+
 ## Verify offline inference
 
 Use airplane mode on a test device after the files are installed. Send a question about the image. Force-stop the app, relaunch, and ask a question about the same image without attaching it again.

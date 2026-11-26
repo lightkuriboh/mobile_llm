@@ -1,4 +1,9 @@
 {
+  "verifyingDownload": "Đang xác minh tệp đã tải…",
+  "partialDownload": "Đã tải {size}",
+  "resumeDownload": "Tiếp tục tải",
+  "discardDownload": "Xóa phần đã tải",
+  "discardDownloadConfirm": "Xóa phần đã tải của tệp này?",
   "@@locale": "vi",
   "appName": "Pocket Chat",
   "chatTab": "Trò chuyện",

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
@@ -21,13 +22,26 @@ class ArtifactStore extends ChangeNotifier {
   Artifact? current;
   double progress = 0;
   HttpClient? _client;
+  ReceivePort? _verification;
+  bool get verifying => _verification != null;
   bool _cancelled = false;
   File file(Artifact a) => File('${root.path}/${a.name}');
   bool has(Artifact a) => file(a).existsSync();
   bool vision(ChatModel m) => m.isLiteRt || has(m.projector!);
+  File _partial(Artifact a) => File('${file(a).path}.download');
+  int partialBytes(Artifact a) => _partial(a).statSync().size;
+
+  void discardPartial(Artifact a) {
+    if (current != null) return;
+    final stage = _partial(a);
+    if (stage.existsSync()) stage.deleteSync();
+    notifyListeners();
+  }
+
   Future<void> cancel() async {
     _cancelled = true;
     _client?.close(force: true);
+    _verification?.sendPort.send(null);
     await channel.invokeMethod<void>('cancel');
   }
 
@@ -37,20 +51,32 @@ class ArtifactStore extends ChangeNotifier {
     progress = 0;
     _cancelled = false;
     notifyListeners();
-    final stage = File('${file(a).path}.${download ? "download" : "import"}');
+    final stage = download ? _partial(a) : File('${file(a).path}.import');
     try {
       await root.create(recursive: true);
-      final offset = download && await stage.exists()
-          ? await stage.length()
-          : 0;
+      var offset = download && await stage.exists() ? await stage.length() : 0;
+      if (offset > a.bytes) {
+        await stage.delete();
+        offset = 0;
+      }
       final space = await channel.invokeMethod<int>('space');
-      if (space != null && space < a.bytes - offset + 64 * 1024 * 1024) {
+      if (_cancelled) return;
+      if (offset != a.bytes &&
+          space != null &&
+          space < a.bytes - offset + 64 * 1024 * 1024) {
         throw const AppProblem(Problem.notEnoughSpace);
       }
       if (download) {
         if (offset != a.bytes) await _download(a, stage, offset);
-        if (await stage.length() != a.bytes ||
-            (await sha256.bind(stage.openRead()).first).toString() != a.sha) {
+        if (_cancelled) return;
+        final length = await stage.length();
+        if (_cancelled) return;
+        if (length < a.bytes) {
+          throw const AppProblem(Problem.downloadFailed);
+        }
+        final digest = await _verify(stage);
+        if (_cancelled) return;
+        if (digest != a.sha) {
           await stage.delete();
           throw const AppProblem(Problem.verificationFailed);
         }
@@ -78,6 +104,27 @@ class ArtifactStore extends ChangeNotifier {
       if (!download && await stage.exists()) await stage.delete();
       current = null;
       notifyListeners();
+    }
+  }
+
+  Future<String?> _verify(File stage) async {
+    final results = _verification = ReceivePort();
+    Isolate? worker;
+    try {
+      progress = 1;
+      notifyListeners();
+      worker = await Isolate.spawn(_hashFile, (
+        stage.path,
+        results.sendPort,
+      ), onError: results.sendPort);
+      final result = await results.first;
+      if (result is String) return result;
+      if (_cancelled) return null;
+      throw const AppProblem(Problem.verificationFailed);
+    } finally {
+      worker?.kill(priority: Isolate.immediate);
+      results.close();
+      _verification = null;
     }
   }
 
@@ -131,4 +178,10 @@ class ArtifactStore extends ChangeNotifier {
     }
     notifyListeners();
   }
+}
+
+Future<void> _hashFile((String, SendPort) request) async {
+  final (path, reply) = request;
+  final digest = await sha256.bind(File(path).openRead()).first;
+  Isolate.exit(reply, digest.toString());
 }

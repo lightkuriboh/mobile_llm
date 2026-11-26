@@ -112,6 +112,33 @@ void main() {
     expect(store.current, isNull);
   });
 
+  test(
+    'cancels verification and can verify the staged file on resume',
+    () async {
+      final model = artifact();
+      final stage = File('${store.file(model).path}.download');
+      await stage.writeAsBytes(bytes);
+      Future<void>? cancellation;
+      void cancelVerification() {
+        if (store.verifying) cancellation ??= store.cancel();
+      }
+
+      store.addListener(cancelVerification);
+      await download(model);
+      expect(cancellation, isNotNull);
+      await cancellation;
+      expect(store.verifying, false);
+      expect(store.current, isNull);
+      expect(store.has(model), false);
+      expect(store.partialBytes(model), bytes.length);
+
+      store.removeListener(cancelVerification);
+      await download(model);
+      expect(await store.file(model).readAsBytes(), bytes);
+      expect(store.partialBytes(model), lessThanOrEqualTo(0));
+    },
+  );
+
   test('rejects a bad digest and reports an HTTP failure separately', () async {
     server.listen((request) async {
       if (request.uri.path == '/missing') {
