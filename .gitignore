@@ -51,3 +51,6 @@ app.*.map.json
 *.gguf
 *.litertlm
 *.apk
+
+# Generated from lib/l10n/*.arb by Flutter.
+lib/l10n/app_localizations*.dart

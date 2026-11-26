@@ -4,6 +4,7 @@ import 'package:flutter_edge_ai/flutter_edge_ai.dart' as edge;
 import 'package:flutter_edge_ai_llama/flutter_edge_ai_llama.dart';
 import 'package:flutter_edge_ai_litertlm/flutter_edge_ai_litertlm.dart';
 
+import '../application/app_problem.dart';
 import '../data/artifacts.dart';
 import '../data/catalog.dart';
 import '../data/chat_store.dart';
@@ -80,12 +81,10 @@ class LocalRuntime implements ChatRuntime {
     await _init();
     final vision = files.vision(model);
     if (!files.has(model.weights)) {
-      throw StateError('Install ${model.label} to continue this chat.');
+      throw const AppProblem(Problem.installModelFirst);
     }
     if (!vision && (image != null || history.any((t) => t.image != null))) {
-      throw StateError(
-        'Import the matching projector to use this image conversation.',
-      );
+      throw const AppProblem(Problem.projectorRequired);
     }
     final key = '${model.id}:${profile.encode()}:$vision';
     try {
@@ -127,9 +126,7 @@ class LocalRuntime implements ChatRuntime {
           await chat.session.sizeInTokens('${profile.prompt} $text') -
           (image == null ? 0 : 256);
       if (remaining < 0) {
-        throw StateError(
-          'Message exceeds the context budget. Shorten it or increase the window.',
-        );
+        throw const AppProblem(Problem.promptTooLong);
       }
       final retained = <Exchange>[];
       for (final turn in history.reversed) {

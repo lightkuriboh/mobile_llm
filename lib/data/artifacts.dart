@@ -4,6 +4,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../application/app_problem.dart';
 import 'catalog.dart';
 
 class ArtifactStore extends ChangeNotifier {
@@ -44,14 +45,14 @@ class ArtifactStore extends ChangeNotifier {
           : 0;
       final space = await channel.invokeMethod<int>('space');
       if (space != null && space < a.bytes - offset + 64 * 1024 * 1024) {
-        throw StateError('Insufficient free space for ${a.name}');
+        throw const AppProblem(Problem.notEnoughSpace);
       }
       if (download) {
         if (offset != a.bytes) await _download(a, stage, offset);
         if (await stage.length() != a.bytes ||
             (await sha256.bind(stage.openRead()).first).toString() != a.sha) {
           await stage.delete();
-          throw StateError('Download verification failed. Try again.');
+          throw const AppProblem(Problem.verificationFailed);
         }
       } else {
         final uri = await channel.invokeMethod<String>('pick');
@@ -64,6 +65,13 @@ class ArtifactStore extends ChangeNotifier {
         });
       }
       if (!_cancelled) await stage.rename(file(a).path);
+    } on Object catch (error) {
+      if (_cancelled) return;
+      if (error is AppProblem || error is PlatformException) rethrow;
+      debugPrint(error.toString());
+      throw AppProblem(
+        download ? Problem.downloadFailed : Problem.importFailed,
+      );
     } finally {
       _client?.close(force: true);
       _client = null;
@@ -94,7 +102,7 @@ class ArtifactStore extends ChangeNotifier {
       await for (final chunk in response) {
         if (_cancelled) break;
         count += chunk.length;
-        if (count > a.bytes) throw StateError('Download exceeds expected size');
+        if (count > a.bytes) throw const AppProblem(Problem.verificationFailed);
         await out.writeFrom(chunk);
         if (count - tick >= 4 * 1024 * 1024) {
           tick = count;

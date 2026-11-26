@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 
 import '../data/chat_store.dart';
+import '../l10n/app_localizations.dart';
 
 Future<Profile?> editProfile(
   BuildContext context,
@@ -23,28 +25,24 @@ class _Editor extends StatefulWidget {
 class _EditorState extends State<_Editor> {
   final form = GlobalKey<FormState>();
   late final p = widget.profile;
-  List<String> values(Profile p) => [
-    p.prompt,
-    '${p.temperature}',
-    '${p.topP}',
-    '${p.topK}',
-    '${p.window}',
-    '${p.output}',
-    p.seed?.toString() ?? '',
+  AppLocalizations get strings => AppLocalizations.of(context);
+  NumberFormat get decimal => NumberFormat('0.0########', strings.localeName);
+  List<String> values(Profile profile) => [
+    profile.prompt,
+    decimal.format(profile.temperature),
+    decimal.format(profile.topP),
+    '${profile.topK}',
+    '${profile.window}',
+    '${profile.output}',
+    profile.seed?.toString() ?? '',
   ];
   late final fields = values(p)
       .map((s) => TextEditingController(text: s))
       .toList();
   late String backend = p.backend;
-  final names = [
-    'System prompt',
-    'Temperature',
-    'Top p',
-    'Top k',
-    'Context window',
-    'Output limit',
-    'Seed (optional)',
-  ];
+
+  double? parseDecimal(String value) =>
+      double.tryParse(value.trim().replaceAll(',', '.'));
   @override
   void dispose() {
     for (final f in fields) {
@@ -55,7 +53,7 @@ class _EditorState extends State<_Editor> {
 
   String? validate(int i, String s) {
     if (i == 0 || (i == 6 && s.isEmpty)) return null;
-    final n = i < 3 ? double.tryParse(s) : int.tryParse(s);
+    final n = i < 3 ? parseDecimal(s) : int.tryParse(s.trim());
     final bounds = [
       (0, 0),
       (0, 2),
@@ -66,82 +64,93 @@ class _EditorState extends State<_Editor> {
       (0, 2147483647),
     ][i];
     if (n == null || !n.isFinite || n < bounds.$1 || n > bounds.$2) {
-      return 'Enter a value from ${bounds.$1} to ${bounds.$2}';
+      return strings.numberBounds('${bounds.$1}', '${bounds.$2}');
     }
-    if (i == 5 && n + 128 >= (int.tryParse(fields[4].text) ?? 0)) {
-      return 'Leave room for the prompt';
+    if (i == 5 && n + 128 >= (int.tryParse(fields[4].text.trim()) ?? 0)) {
+      return strings.leavePromptRoom;
     }
     return null;
   }
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: Text(widget.title),
-    content: Form(
-      key: form,
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (var i = 0; i < fields.length; i++)
-              TextFormField(
-                controller: fields[i],
-                decoration: InputDecoration(labelText: names[i]),
-                maxLines: i == 0 ? 3 : 1,
-                keyboardType: i == 0
-                    ? TextInputType.multiline
-                    : const TextInputType.numberWithOptions(decimal: true),
-                validator: (s) => validate(i, s ?? ''),
+  Widget build(BuildContext context) {
+    final names = [
+      strings.systemPrompt,
+      strings.temperature,
+      strings.topP,
+      strings.topK,
+      strings.contextWindow,
+      strings.outputLimit,
+      strings.seed,
+    ];
+    return AlertDialog(
+      title: Text(widget.title),
+      content: Form(
+        key: form,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < fields.length; i++)
+                TextFormField(
+                  controller: fields[i],
+                  decoration: InputDecoration(labelText: names[i]),
+                  maxLines: i == 0 ? 3 : 1,
+                  keyboardType: i == 0
+                      ? TextInputType.multiline
+                      : const TextInputType.numberWithOptions(decimal: true),
+                  validator: (s) => validate(i, s ?? ''),
+                ),
+              DropdownButtonFormField(
+                key: ValueKey(backend),
+                initialValue: backend,
+                decoration: InputDecoration(labelText: strings.backend),
+                items: [
+                  for (final b in ['cpu', 'gpu'])
+                    DropdownMenuItem(value: b, child: Text(b.toUpperCase())),
+                ],
+                onChanged: (b) => setState(() => backend = b!),
               ),
-            DropdownButtonFormField(
-              key: ValueKey(backend),
-              initialValue: backend,
-              decoration: const InputDecoration(labelText: 'Compute backend'),
-              items: [
-                for (final b in ['cpu', 'gpu'])
-                  DropdownMenuItem(value: b, child: Text(b.toUpperCase())),
-              ],
-              onChanged: (b) => setState(() => backend = b!),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () {
-          final defaults = widget.defaults;
-          final restored = values(defaults);
-          for (var i = 0; i < fields.length; i++) {
-            fields[i].text = restored[i];
-          }
-          setState(() => backend = defaults.backend);
-        },
-        child: const Text('Use defaults'),
-      ),
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('Cancel'),
-      ),
-      FilledButton(
-        onPressed: () {
-          if (!form.currentState!.validate()) return;
-          Navigator.pop(
-            context,
-            Profile(
-              prompt: fields[0].text,
-              temperature: double.parse(fields[1].text),
-              topP: double.parse(fields[2].text),
-              topK: int.parse(fields[3].text),
-              window: int.parse(fields[4].text),
-              output: int.parse(fields[5].text),
-              seed: int.tryParse(fields[6].text),
-              backend: backend,
-            ),
-          );
-        },
-        child: const Text('Save'),
-      ),
-    ],
-  );
+      actions: [
+        TextButton(
+          onPressed: () {
+            final defaults = widget.defaults;
+            final restored = values(defaults);
+            for (var i = 0; i < fields.length; i++) {
+              fields[i].text = restored[i];
+            }
+            setState(() => backend = defaults.backend);
+          },
+          child: Text(strings.useDefaults),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(strings.cancel),
+        ),
+        FilledButton(
+          onPressed: () {
+            if (!form.currentState!.validate()) return;
+            Navigator.pop(
+              context,
+              Profile(
+                prompt: fields[0].text,
+                temperature: parseDecimal(fields[1].text)!,
+                topP: parseDecimal(fields[2].text)!,
+                topK: int.parse(fields[3].text.trim()),
+                window: int.parse(fields[4].text.trim()),
+                output: int.parse(fields[5].text.trim()),
+                seed: int.tryParse(fields[6].text.trim()),
+                backend: backend,
+              ),
+            );
+          },
+          child: Text(strings.save),
+        ),
+      ],
+    );
+  }
 }

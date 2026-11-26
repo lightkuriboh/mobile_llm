@@ -51,4 +51,20 @@ void main() {
     expect(gg[0].projector, gg[1].projector);
     expect(gg[0].projector, isNot(gg[2].projector));
   });
+  test('Vietnamese titles keep combining marks and text intact', () async {
+    final db = ChatStore(NativeDatabase.memory());
+    addTearDown(db.close);
+    const accented = 'a\u0302\u0301';
+    final prefix = '${'x' * 55}$accented';
+    final question = '$prefix là âm tiết có dấu.';
+    final (chat, _) = await db.begin(
+      null,
+      'e2bQ2',
+      const Profile(),
+      question,
+      null,
+    );
+    expect((await db.chats()).single.read<String>('title'), prefix);
+    expect((await db.turns(chat)).single.read<String>('question'), question);
+  });
 }

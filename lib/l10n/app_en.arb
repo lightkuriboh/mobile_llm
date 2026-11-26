@@ -1,0 +1,112 @@
+{
+  "@@locale": "en",
+  "appName": "Pocket Chat",
+  "chatTab": "Chat",
+  "historyTab": "History",
+  "modelsTab": "Models",
+  "language": "Language",
+  "systemLanguage": "Device language",
+  "cancel": "Cancel",
+  "remove": "Remove",
+  "save": "Save",
+  "chatSettings": "Chat settings",
+  "newConversation": "New conversation",
+  "newChat": "New chat",
+  "removeChat": "Remove this conversation?",
+  "renameChat": "Rename conversation",
+  "removeModelConfirm": "Remove {model}?",
+  "@removeModelConfirm": {
+    "placeholders": {
+      "model": {
+        "type": "String"
+      }
+    }
+  },
+  "removeModel": "Remove model",
+  "emptyHistory": "Your conversations appear here.",
+  "rename": "Rename",
+  "delete": "Delete",
+  "textAndImages": "Text and images",
+  "textOnly": "Text only · install the image projector for photos",
+  "modelRequired": "Model requires installation",
+  "emptyChat": "Start a conversation",
+  "imageUnavailable": "Image unavailable",
+  "imageAttached": "Image attached",
+  "removeImage": "Remove image",
+  "attachImage": "Attach image",
+  "messageHint": "Message",
+  "stop": "Stop",
+  "send": "Send",
+  "retry": "Retry",
+  "stopping": "Stopping…",
+  "openingModel": "Opening model…",
+  "generating": "Generating…",
+  "stopped": "Stopped",
+  "interrupted": "Interrupted",
+  "describeImage": "Describe this image.",
+  "defaultPrompt": "Answer clearly. Reply in the language the user uses unless asked otherwise. Describe what you can see in attached images.",
+  "weights": "Weights",
+  "imageProjector": "Image projector",
+  "instructionTuned": "Instruction tuned · LiteRT-LM",
+  "installed": "Installed",
+  "importArtifact": "Import {artifact}",
+  "@importArtifact": {
+    "placeholders": {
+      "artifact": {
+        "type": "String"
+      }
+    }
+  },
+  "downloadArtifact": "Download {artifact}",
+  "@downloadArtifact": {
+    "placeholders": {
+      "artifact": {
+        "type": "String"
+      }
+    }
+  },
+  "cancelTransfer": "Cancel transfer",
+  "defaults": "Defaults",
+  "modelDefaults": "Model defaults",
+  "useDefaults": "Use defaults",
+  "systemPrompt": "System prompt",
+  "temperature": "Temperature",
+  "topP": "Top p",
+  "topK": "Top k",
+  "contextWindow": "Context window (tokens)",
+  "outputLimit": "Output limit (tokens)",
+  "seed": "Seed (optional)",
+  "backend": "Compute backend",
+  "numberBounds": "Enter a value from {min} to {max}.",
+  "@numberBounds": {
+    "placeholders": {
+      "min": {
+        "type": "String"
+      },
+      "max": {
+        "type": "String"
+      }
+    }
+  },
+  "leavePromptRoom": "Leave room for the prompt.",
+  "imageTooLarge": "Choose a smaller image.",
+  "imageReadFailed": "Unable to read the image.",
+  "notEnoughSpace": "Not enough free storage for this file.",
+  "verificationFailed": "Download verification failed. Try again.",
+  "downloadFailed": "Unable to download the file. Check your connection and try again.",
+  "invalidWeightFile": "The selected file does not match this model or projector.",
+  "importFailed": "Unable to import the file. Check the file and available space.",
+  "installModelFirst": "Install {model} to continue this chat.",
+  "@installModelFirst": {
+    "placeholders": {
+      "model": {
+        "type": "String"
+      }
+    }
+  },
+  "projectorRequired": "Import the matching image projector to continue this chat.",
+  "promptTooLong": "The message exceeds the context limit. Shorten it or increase the context window.",
+  "emptyAnswer": "The model returned an empty answer.",
+  "generationFailed": "Unable to generate a reply with this model.",
+  "unexpectedError": "Something went wrong. Try again."
+}

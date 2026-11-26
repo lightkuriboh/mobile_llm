@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:characters/characters.dart';
 import 'package:drift/drift.dart';
 
 class Profile {
@@ -8,8 +9,7 @@ class Profile {
   final int topK, window, output;
   final int? seed;
   const Profile({
-    this.prompt =
-        'Answer clearly. Describe what you can see in attached images.',
+    this.prompt = 'Answer clearly. Reply in the language the user uses unless asked otherwise. Describe what you can see in attached images.',
     this.temperature = 1,
     this.topP = .95,
     this.topK = 64,
@@ -80,14 +80,12 @@ class ChatStore extends GeneratedDatabase {
     'SELECT t.*, a.id AS attempt,a.answer,a.status,a.error FROM turns t JOIN attempts a ON a.turn=t.id WHERE chat=? ORDER BY t.id,a.id',
     variables: [Variable(id)],
   ).get();
-  Future<Profile> defaults(String model) async {
+  Future<Profile?> savedDefaults(String model) async {
     final r = await customSelect(
       'SELECT settings FROM profiles WHERE model=?',
       variables: [Variable(model)],
     ).getSingleOrNull();
-    return r == null
-        ? const Profile()
-        : Profile.decode(r.read<String>('settings'));
+    return r == null ? null : Profile.decode(r.read<String>('settings'));
   }
 
   Future<void> saveDefaults(String model, Profile p) => customStatement(
@@ -116,7 +114,7 @@ class ChatStore extends GeneratedDatabase {
         await customInsert(
           'INSERT INTO chats(title,model,settings,updated) VALUES(?,?,?,?)',
           variables: [
-            Variable(String.fromCharCodes(text.runes.take(56))),
+            Variable(text.characters.take(56).toString()),
             Variable(model),
             Variable(profile.encode()),
             Variable(now),

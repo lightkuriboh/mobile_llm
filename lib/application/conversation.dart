@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import '../data/chat_store.dart';
 import '../data/catalog.dart';
 import '../inference/runtime.dart';
+import 'app_problem.dart';
 
 class ConversationController extends ChangeNotifier {
   ConversationController(this.store, this.runtime);
@@ -10,11 +11,6 @@ class ConversationController extends ChangeNotifier {
   final ChatRuntime runtime;
   bool busy = false, stopping = false;
   String live = '';
-  String get status => stopping
-      ? 'Stopping…'
-      : live.isEmpty
-      ? 'Opening model…'
-      : 'Generating…';
   Future<void> stop() async {
     if (!busy || stopping) return;
     stopping = true;
@@ -81,16 +77,17 @@ class ConversationController extends ChangeNotifier {
         }
       }
       if (!stopping && live.trim().isEmpty) {
-        throw StateError('The model returned an empty answer.');
+        throw const AppProblem(Problem.emptyAnswer);
       }
       await store.checkpoint(attempt, live, stopping ? 'stopped' : 'complete');
     } catch (e) {
       if (attempt == null) rethrow;
+      if (!stopping && e is! AppProblem) debugPrint(e.toString());
       await store.checkpoint(
         attempt,
         live,
         stopping ? 'stopped' : 'failed',
-        stopping ? null : e.toString(),
+        e is AppProblem && !stopping ? e.code.name : null,
       );
     } finally {
       busy = false;

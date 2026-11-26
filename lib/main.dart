@@ -6,12 +6,17 @@ import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'data/artifacts.dart';
 import 'application/conversation.dart';
+import 'application/app_problem.dart';
 import 'data/catalog.dart';
 import 'data/chat_store.dart';
 import 'inference/runtime.dart';
+import 'l10n/app_localizations.dart';
+import 'ui/language.dart';
+import 'ui/localized_problem.dart';
 import 'ui/models.dart';
 import 'ui/settings.dart';
 
@@ -22,39 +27,72 @@ void main() async {
     NativeDatabase.createInBackground(File('${root.path}/chat.sqlite')),
   );
   final files = ArtifactStore(Directory('${root.path}/models'));
+  final preferences = SharedPreferencesAsync();
+  const languageKey = 'appLanguage';
+  final savedLanguage = await preferences.getString(languageKey);
   runApp(
-    PocketChat(db: db, files: files, root: root, runtime: LocalRuntime(files)),
+    PocketChat(
+      db: db,
+      files: files,
+      root: root,
+      runtime: LocalRuntime(files),
+      initialLanguage:
+          AppLanguage.values.asNameMap()[savedLanguage] ?? AppLanguage.device,
+      saveLanguage: (value) => preferences.setString(languageKey, value.name),
+    ),
   );
 }
 
-class PocketChat extends StatelessWidget {
+class PocketChat extends StatefulWidget {
   const PocketChat({
     super.key,
     required this.db,
     required this.files,
     required this.root,
     required this.runtime,
+    this.initialLanguage = AppLanguage.device,
+    required this.saveLanguage,
   });
   final ChatStore db;
   final ArtifactStore files;
   final Directory root;
   final ChatRuntime runtime;
+  final AppLanguage initialLanguage;
+  final Future<void> Function(AppLanguage) saveLanguage;
+
+  @override
+  State<PocketChat> createState() => _PocketChatState();
+}
+
+class _PocketChatState extends State<PocketChat> {
+  late AppLanguage language = widget.initialLanguage;
+
+  Future<void> changeLanguage(AppLanguage value) async {
+    await widget.saveLanguage(value);
+    if (mounted) setState(() => language = value);
+  }
+
   @override
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
-    title: 'Pocket Chat',
+    onGenerateTitle: (context) => AppLocalizations.of(context).appName,
+    locale: language.locale,
+    localizationsDelegates: AppLocalizations.localizationsDelegates,
+    supportedLocales: AppLocalizations.supportedLocales,
     theme: ThemeData(
       colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xff315b54)),
       scaffoldBackgroundColor: const Color(0xfff8f9f6),
       useMaterial3: true,
     ),
-    home: _Home(this),
+    home: _Home(widget, language, changeLanguage),
   );
 }
 
 class _Home extends StatefulWidget {
-  const _Home(this.app);
+  const _Home(this.app, this.language, this.changeLanguage);
   final PocketChat app;
+  final AppLanguage language;
+  final Future<void> Function(AppLanguage) changeLanguage;
   @override
   State<_Home> createState() => _HomeState();
 }
@@ -65,7 +103,9 @@ class _HomeState extends State<_Home> {
   final draft = TextEditingController(), scroll = ScrollController();
   var tab = 2, working = false;
   ChatModel model = catalog.first;
-  Profile profile = const Profile();
+  Profile? profile;
+  AppLocalizations get strings => AppLocalizations.of(context);
+  Profile get factoryProfile => Profile(prompt: strings.defaultPrompt);
   int? chat;
   File? attachment;
   List<QueryRow> chats = [], turns = [];
@@ -73,7 +113,11 @@ class _HomeState extends State<_Home> {
   bool get busy => generation.busy;
   bool get stopping => generation.stopping;
   String get live => generation.live;
-  String get status => generation.status;
+  String get status => stopping
+      ? strings.stopping
+      : live.isEmpty
+      ? strings.openingModel
+      : strings.generating;
   void onGeneration() {
     refresh();
     bottom();
@@ -128,8 +172,9 @@ class _HomeState extends State<_Home> {
 
   void notice(Object message) {
     if (mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(message.toString())));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(localizedException(strings, message))),
+      );
     }
   }
 
@@ -157,7 +202,7 @@ class _HomeState extends State<_Home> {
   Future<void> newChat(ChatModel selected) async {
     await clearDraft();
     model = selected;
-    profile = await db.defaults(model.id);
+    profile = await db.savedDefaults(model.id);
     chat = null;
     turns = [];
     tab = 0;
@@ -186,11 +231,11 @@ class _HomeState extends State<_Home> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(c, false),
-              child: const Text('Cancel'),
+              child: Text(strings.cancel),
             ),
             FilledButton(
               onPressed: () => Navigator.pop(c, true),
-              child: const Text('Remove'),
+              child: Text(strings.remove),
             ),
           ],
         ),
@@ -205,7 +250,7 @@ class _HomeState extends State<_Home> {
     );
     if (x == null) return;
     if (await x.length() > 24 * 1024 * 1024) {
-      throw StateError('Choose a smaller image');
+      throw const AppProblem(Problem.imageTooLarge);
     }
     final buffer = await ui.ImmutableBuffer.fromUint8List(
       await x.readAsBytes(),
@@ -214,7 +259,7 @@ class _HomeState extends State<_Home> {
       final descriptor = await ui.ImageDescriptor.encoded(buffer);
       try {
         if (descriptor.width * descriptor.height > 16000000) {
-          throw StateError('Image dimensions are too large');
+          throw const AppProblem(Problem.imageTooLarge);
         }
         final codec = await descriptor.instantiateCodec();
         try {
@@ -223,7 +268,7 @@ class _HomeState extends State<_Home> {
             final bytes = await frame.image.toByteData(
               format: ui.ImageByteFormat.png,
             );
-            if (bytes == null) throw StateError('Unable to read image');
+            if (bytes == null) throw const AppProblem(Problem.imageReadFailed);
             final dir = await Directory('${app.root.path}/media')
                 .create(recursive: true);
             final file = File(
@@ -242,6 +287,10 @@ class _HomeState extends State<_Home> {
       } finally {
         descriptor.dispose();
       }
+    } on AppProblem {
+      rethrow;
+    } on Exception {
+      throw const AppProblem(Problem.imageReadFailed);
     } finally {
       buffer.dispose();
     }
@@ -249,24 +298,28 @@ class _HomeState extends State<_Home> {
 
   Future<void> send([QueryRow? retry]) async {
     if (busy || working) return;
-    final image = retry?.readNullable<String>('image') ?? attachment?.path;
+    final image = retry == null
+        ? attachment?.path
+        : retry.readNullable<String>('image');
     final question =
         retry?.read<String>('question') ??
         (draft.text.trim().isEmpty && image != null
-            ? 'Describe this image.'
+            ? strings.describeImage
             : draft.text.trim());
     if (question.isEmpty) return;
+    final snapshot = profile ?? factoryProfile;
     working = true;
     try {
       await generation.send(
         chat: chat,
         model: model,
-        profile: profile,
+        profile: snapshot,
         question: question,
         image: image,
         retryTurn: retry?.read<int>('id'),
         onSaved: (id) async {
           chat = id;
+          profile = snapshot;
           if (retry == null) {
             attachment = null;
             draft.clear();
@@ -296,12 +349,12 @@ class _HomeState extends State<_Home> {
   }
 
   Future<void> settings() async {
-    final defaults = await db.defaults(model.id);
+    final defaults = await db.savedDefaults(model.id) ?? factoryProfile;
     if (!mounted) return;
     final value = await editProfile(
       context,
-      profile,
-      'Chat settings',
+      profile ?? defaults,
+      strings.chatSettings,
       defaults: defaults,
     );
     if (value != null) {
@@ -313,7 +366,7 @@ class _HomeState extends State<_Home> {
   Future<void> manage(QueryRow row, String action) async {
     final id = row.read<int>('id');
     if (action == 'delete') {
-      if (!await confirm('Remove this conversation?')) return;
+      if (!await confirm(strings.removeChat)) return;
       final images = (await db.turns(id))
           .map((r) => r.readNullable<String>('image'))
           .nonNulls
@@ -332,7 +385,7 @@ class _HomeState extends State<_Home> {
       final value = await showDialog<String>(
         context: context,
         builder: (c) => AlertDialog(
-          title: const Text('Rename conversation'),
+          title: Text(strings.renameChat),
           content: TextFormField(
             initialValue: name,
             onChanged: (s) => name = s,
@@ -340,7 +393,7 @@ class _HomeState extends State<_Home> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(c, name.trim()),
-              child: const Text('Save'),
+              child: Text(strings.save),
             ),
           ],
         ),
@@ -355,17 +408,40 @@ class _HomeState extends State<_Home> {
     final locked = busy || working || app.files.current != null;
     return Scaffold(
       appBar: AppBar(
-        title: Text(['Pocket Chat', 'History', 'Models'][tab]),
+        title: Text(
+          [strings.appName, strings.historyTab, strings.modelsTab][tab],
+        ),
         actions: [
+          PopupMenuButton<AppLanguage>(
+            tooltip: strings.language,
+            icon: const Icon(Icons.language),
+            enabled: !locked,
+            initialValue: widget.language,
+            onSelected: (value) => guard(() => widget.changeLanguage(value)),
+            itemBuilder: (_) => [
+              PopupMenuItem(
+                value: AppLanguage.device,
+                child: Text(strings.systemLanguage),
+              ),
+              const PopupMenuItem(
+                value: AppLanguage.english,
+                child: Text('English'),
+              ),
+              const PopupMenuItem(
+                value: AppLanguage.vietnamese,
+                child: Text('Tiếng Việt'),
+              ),
+            ],
+          ),
           if (tab == 0)
             IconButton(
-              tooltip: 'Chat settings',
+              tooltip: strings.chatSettings,
               onPressed: locked ? null : () => guard(settings),
               icon: const Icon(Icons.tune),
             ),
           if (tab != 2)
             IconButton(
-              tooltip: 'New conversation',
+              tooltip: strings.newConversation,
               onPressed: locked ? null : () => guard(() => newChat(model)),
               icon: const Icon(Icons.edit_square),
             ),
@@ -378,7 +454,7 @@ class _HomeState extends State<_Home> {
             db: db,
             choose: (m) => guard(() => newChat(m)),
             remove: (m) => guard(() async {
-              if (await confirm('Remove ${m.label}?')) {
+              if (await confirm(strings.removeModelConfirm(m.label))) {
                 await app.runtime.release();
                 await app.files.remove(m);
               }
@@ -386,7 +462,7 @@ class _HomeState extends State<_Home> {
           ),
           1 =>
             chats.isEmpty
-                ? const Center(child: Text('Your conversations appear here.'))
+                ? Center(child: Text(strings.emptyHistory))
                 : ListView(
                     children: [
                       for (final r in chats)
@@ -407,7 +483,9 @@ class _HomeState extends State<_Home> {
                                 PopupMenuItem(
                                   value: a,
                                   child: Text(
-                                    a == 'rename' ? 'Rename' : 'Delete',
+                                    a == 'rename'
+                                        ? strings.rename
+                                        : strings.delete,
                                   ),
                                 ),
                             ],
@@ -424,17 +502,17 @@ class _HomeState extends State<_Home> {
                 subtitle: Text(
                   app.files.has(model.weights)
                       ? (app.files.vision(model)
-                            ? 'Text and images'
-                            : 'Text · projector required for images')
-                      : 'Model requires installation',
+                            ? strings.textAndImages
+                            : strings.textOnly)
+                      : strings.modelRequired,
                 ),
               ),
               Expanded(
                 child: turns.isEmpty
-                    ? const Center(
+                    ? Center(
                         child: Text(
-                          'Start a conversation',
-                          style: TextStyle(fontSize: 22),
+                          strings.emptyChat,
+                          style: const TextStyle(fontSize: 22),
                         ),
                       )
                     : ListView.builder(
@@ -467,10 +545,9 @@ class _HomeState extends State<_Home> {
                                             Image.file(
                                               File(image),
                                               height: 120,
-                                              errorBuilder: (_, _, _) =>
-                                                  const Text(
-                                                    'Image unavailable',
-                                                  ),
+                                              errorBuilder: (_, _, _) => Text(
+                                                strings.imageUnavailable,
+                                              ),
                                             ),
                                           Text(r.read<String>('question')),
                                         ],
@@ -489,11 +566,22 @@ class _HomeState extends State<_Home> {
                                 ),
                               ),
                               if (state != 'complete' && state != 'generating')
-                                Text(r.readNullable<String>('error') ?? state),
+                                Text(switch (state) {
+                                  'stopped' => strings.stopped,
+                                  'interrupted' => strings.interrupted,
+                                  _ => localizedProblem(
+                                    strings,
+                                    Problem.fromCode(
+                                      r.readNullable<String>('error'),
+                                    ),
+                                    model: model.label,
+                                    generating: true,
+                                  ),
+                                }),
                               if (last && !busy && state != 'complete')
                                 TextButton(
                                   onPressed: () => send(r),
-                                  child: const Text('Retry'),
+                                  child: Text(strings.retry),
                                 ),
                             ],
                           );
@@ -503,9 +591,9 @@ class _HomeState extends State<_Home> {
               if (attachment != null)
                 ListTile(
                   leading: Image.file(attachment!, width: 48),
-                  title: const Text('Image attached'),
+                  title: Text(strings.imageAttached),
                   trailing: IconButton(
-                    tooltip: 'Remove image',
+                    tooltip: strings.removeImage,
                     onPressed: () => guard(() async {
                       await attachment!.delete();
                       attachment = null;
@@ -518,7 +606,7 @@ class _HomeState extends State<_Home> {
                 child: Row(
                   children: [
                     IconButton(
-                      tooltip: 'Attach image',
+                      tooltip: strings.attachImage,
                       onPressed: locked || !app.files.vision(model)
                           ? null
                           : () => guard(photo),
@@ -530,14 +618,14 @@ class _HomeState extends State<_Home> {
                         enabled: !busy,
                         minLines: 1,
                         maxLines: 4,
-                        decoration: const InputDecoration(
-                          hintText: 'Message',
-                          border: OutlineInputBorder(),
+                        decoration: InputDecoration(
+                          hintText: strings.messageHint,
+                          border: const OutlineInputBorder(),
                         ),
                       ),
                     ),
                     IconButton.filled(
-                      tooltip: busy ? 'Stop' : 'Send',
+                      tooltip: busy ? strings.stop : strings.send,
                       onPressed: busy
                           ? (stopping ? null : stop)
                           : (locked || !app.files.has(model.weights)
@@ -559,15 +647,18 @@ class _HomeState extends State<_Home> {
             setState(() => tab = i);
           }
         },
-        destinations: const [
+        destinations: [
           NavigationDestination(
-            icon: Icon(Icons.chat_bubble_outline),
-            label: 'Chat',
+            icon: const Icon(Icons.chat_bubble_outline),
+            label: strings.chatTab,
           ),
-          NavigationDestination(icon: Icon(Icons.history), label: 'History'),
           NavigationDestination(
-            icon: Icon(Icons.layers_outlined),
-            label: 'Models',
+            icon: const Icon(Icons.history),
+            label: strings.historyTab,
+          ),
+          NavigationDestination(
+            icon: const Icon(Icons.layers_outlined),
+            label: strings.modelsTab,
           ),
         ],
       ),

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile_llm_app/data/chat_store.dart';
 import 'package:mobile_llm_app/ui/settings.dart';
+import 'package:mobile_llm_app/l10n/app_localizations.dart';
 
 void main() {
   testWidgets(
@@ -11,6 +12,8 @@ void main() {
       const defaults = Profile(prompt: '', temperature: 0.4, window: 4096);
       await tester.pumpWidget(
         MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
           home: Builder(
             builder: (context) => Scaffold(
               body: TextButton(
@@ -35,6 +38,43 @@ void main() {
       await tester.tap(find.text('Save'));
       await tester.pumpAndSettle();
       expect(result?.encode(), defaults.encode());
+    },
+  );
+  testWidgets(
+    'Vietnamese editor accepts a decimal comma and accented prompts',
+    (tester) async {
+      Profile? result;
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale('vi'),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: TextButton(
+                onPressed: () async {
+                  result = await editProfile(
+                    context,
+                    const Profile(),
+                    'Cài đặt',
+                  );
+                },
+                child: const Text('Mở'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Mở'));
+      await tester.pumpAndSettle();
+      final fields = find.byType(TextFormField);
+      expect(find.text('Nhiệt độ'), findsOneWidget);
+      await tester.enterText(fields.at(0), 'Hãy trả lời bằng tiếng Việt.');
+      await tester.enterText(fields.at(1), '0,65');
+      await tester.tap(find.text('Lưu'));
+      await tester.pumpAndSettle();
+      expect(result?.prompt, 'Hãy trả lời bằng tiếng Việt.');
+      expect(result?.temperature, 0.65);
     },
   );
 }

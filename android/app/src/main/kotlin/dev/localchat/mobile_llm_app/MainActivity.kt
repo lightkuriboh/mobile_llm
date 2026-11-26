@@ -16,6 +16,7 @@ class MainActivity : FlutterActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val cancelled = AtomicBoolean(false)
     private lateinit var files: MethodChannel
+    private class InvalidArtifact : Exception()
     private var picking: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
@@ -52,7 +53,7 @@ class MainActivity : FlutterActivity() {
                                         val n = input.read(buffer)
                                         if (n < 0) break
                                         total += n
-                                        require(total <= size) { "Selected file exceeds expected size" }
+                                        if (total > size) throw InvalidArtifact()
                                         output.write(buffer, 0, n)
                                         digest.update(buffer, 0, n)
                                         if (total - last >= 16L * 1024 * 1024) {
@@ -64,11 +65,12 @@ class MainActivity : FlutterActivity() {
                                 }
                             }
                             val actual = digest.digest().joinToString("") { "%02x".format(it) }
-                            require(total == size && actual == sha) { "File does not match the selected model or projector" }
+                            if (total != size || actual != sha) throw InvalidArtifact()
                             runOnUiThread { result.success(null) }
                         } catch (e: Exception) {
                             dest.delete()
-                            runOnUiThread { result.error("import", e.message, null) }
+                            val code = if (e is InvalidArtifact) "invalidWeightFile" else "importFailed"
+                            runOnUiThread { result.error(code, null, null) }
                         }
                     }
                 }
