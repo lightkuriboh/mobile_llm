@@ -15,6 +15,8 @@ Open **Models** and select **Import weights** or **Download weights** on the des
 
 The Models screen edits per-model **Defaults**. The settings button in an open chat adjusts that chat’s prompt and sampling parameters. **History** reopens, renames and deletes conversations. Removing weights preserves transcripts. Interrupted attempts remain visible and can be retried.
 
+Pocket Chat supports **English** and **Tiếng Việt**. The globe menu follows the device language by default and saves an explicit selection across launches. New chats use a localized default prompt that asks the model to reply in the language of your message. Existing chats keep their saved prompts and transcripts. You can also set an explicit reply language in the system prompt. Vietnamese sampling fields accept decimal commas.
+
 ## Build and test
 
 ```sh
@@ -42,4 +44,6 @@ adb shell cat "$fixture_dir/results.jsonl"
 
 Keep the catalog filenames for probe inputs and test one pair at a time. Fixture 1 has the blue square on the left and the red circle on the right. Fixture 2 reverses them. Check the answer content and the restored follow-ups. A completed stream alone does not establish vision accuracy. The report appends one JSON record per result. Restore the test device’s original connectivity setting afterward and rebuild with the default entry point to use the interactive app.
 
-See the [design](docs/design.md) for artifact identities and the [implementation plan](docs/implementation-plan.md) for the acceptance matrix.
+Add `--dart-define=PROBE_LANGUAGE=vi` to the probe build to ask the questions in Vietnamese. Add `--dart-define=PROBE_USE_INSTALLED_MODELS=true` to reuse the first compatible model in the app’s existing local model directory. The runner still reads the two fixture images from the external files directory.
+
+See the [design](docs/design.md) for artifact identities, the [implementation plan](docs/implementation-plan.md) for the acceptance matrix, and the [verification report](docs/android-verification.md) for measured results.

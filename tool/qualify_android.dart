@@ -9,6 +9,7 @@ import 'package:mobile_llm_app/data/artifacts.dart';
 import 'package:mobile_llm_app/data/catalog.dart';
 import 'package:mobile_llm_app/data/chat_store.dart';
 import 'package:mobile_llm_app/inference/runtime.dart';
+import 'package:mobile_llm_app/l10n/app_localizations.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -19,7 +20,13 @@ void main() async {
       ),
     ),
   );
+  const vietnamese = String.fromEnvironment('PROBE_LANGUAGE') == 'vi';
+  const installed = bool.fromEnvironment('PROBE_USE_INSTALLED_MODELS');
   final root = (await getExternalStorageDirectory())!;
+  final modelRoot = installed
+      ? Directory('${(await getApplicationSupportDirectory()).path}/models')
+      : root;
+  final strings = lookupAppLocalizations(Locale(vietnamese ? 'vi' : 'en'));
   final report = File('${root.path}/results.jsonl');
   Future<void> record(Map<String, Object?> result) async {
     debugPrint('Qualification ${jsonEncode(result)}');
@@ -30,7 +37,7 @@ void main() async {
     );
   }
 
-  final store = ArtifactStore(root);
+  final store = ArtifactStore(modelRoot);
   final runtime = LocalRuntime(store);
   try {
     final model = catalog.firstWhere(
@@ -41,11 +48,21 @@ void main() async {
           .toString();
       if (sha != a.sha) throw StateError('Incorrect digest for ${a.name}');
     }
-    await record({'model': model.id, 'verified': true});
-    const profile = Profile(output: 48, temperature: 0);
+    await record({
+      'model': model.id,
+      'verified': true,
+      'locale': strings.localeName,
+    });
+    final profile = Profile(
+      output: 64,
+      temperature: 0,
+      prompt: strings.defaultPrompt,
+    );
     for (final index in [1, 2]) {
       final path = '${root.path}/$index.png';
-      const question = 'Which shape is on the left, and what color is it?';
+      const question = vietnamese
+          ? 'Hình bên trái là hình gì và có màu gì?'
+          : 'Which shape is on the left, and what color is it?';
       final watch = Stopwatch()..start();
       final answer = await runtime
           .answer(model, profile, [], question, path)
@@ -63,7 +80,9 @@ void main() async {
             model,
             profile,
             [(question: question, image: path, answer: answer)],
-            'What was on the right?',
+            vietnamese
+                ? 'Hình bên phải là hình gì và có màu gì?'
+                : 'What was on the right?',
             null,
           )
           .join();
