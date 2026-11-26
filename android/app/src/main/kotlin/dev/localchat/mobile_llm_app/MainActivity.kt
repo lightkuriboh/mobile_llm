@@ -34,10 +34,11 @@ class MainActivity : FlutterActivity() {
                     }, 792)
                 }
                 "cancel" -> { cancelled.set(true); result.success(null) }
-                "copy" -> {
+                "copy", "copyAdapter" -> {
+                    val isAdapter = call.method == "copyAdapter"
                     val uri = Uri.parse(call.argument<String>("uri"))
                     val dest = File(call.argument<String>("destination")!!)
-                    val sha = call.argument<String>("sha")!!
+                    val sha = if (isAdapter) null else requireNotNull(call.argument<String>("sha"))
                     val size = call.argument<Number>("bytes")!!.toLong()
                     val alternateSize = call.argument<Number>("alternateBytes")?.toLong()
                     val alternateSha = call.argument<String>("alternateSha")
@@ -70,11 +71,15 @@ class MainActivity : FlutterActivity() {
                             val actual = digest.digest().joinToString("") { "%02x".format(it) }
                             val primary = total == size && actual == sha
                             val alternate = total == alternateSize && actual == alternateSha
-                            if (!primary && !alternate) throw InvalidArtifact()
-                            runOnUiThread { result.success(null) }
+                            if (!isAdapter && !primary && !alternate) throw InvalidArtifact()
+                            runOnUiThread { result.success(if (isAdapter) actual else null) }
                         } catch (e: Exception) {
                             dest.delete()
-                            val code = if (e is InvalidArtifact) "invalidWeightFile" else "importFailed"
+                            val code = when {
+                                e !is InvalidArtifact -> "importFailed"
+                                isAdapter -> "invalidLoraAdapter"
+                                else -> "invalidWeightFile"
+                            }
                             runOnUiThread { result.error(code, null, null) }
                         }
                     }

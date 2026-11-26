@@ -124,6 +124,7 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
     ChatModel model,
     Profile profile,
     bool vision,
+    String? loraPath,
   ) async {
     final key = (
       model: model.id,
@@ -146,6 +147,7 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
       topK: profile.topK,
       randomSeed: profile.seed,
       maxOutputTokens: profile.output,
+      loraPath: loraPath,
       supportImage: vision,
     );
   }
@@ -166,6 +168,13 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
     if (image != null && !files.vision(model)) {
       throw const AppProblem(Problem.projectorRequired);
     }
+    final loraId = profile.loraId;
+    final loraPath = loraId == null
+        ? null
+        : files.adapterFile(model, loraId)?.path;
+    if (loraId != null && loraPath == null) {
+      throw const AppProblem(Problem.loraUnavailable);
+    }
     // A loaded vision model can also tokenize history. On a cold text
     // follow-up, use the text model to find out which images still fit.
     final startWithVision =
@@ -178,7 +187,7 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
             files.vision(model) &&
             history.any((turn) => turn.image != null));
     try {
-      var chat = await _openChat(model, profile, startWithVision);
+      var chat = await _openChat(model, profile, startWithVision, loraPath);
       if (chat == null || _stopped) return;
       var remaining =
           profile.window -
@@ -207,7 +216,7 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
       }
       if (_stopped) return;
       if (needsVision != startWithVision) {
-        chat = await _openChat(model, profile, needsVision);
+        chat = await _openChat(model, profile, needsVision, loraPath);
         if (chat == null || _stopped) return;
       }
       final replay = <edge.Message>[];

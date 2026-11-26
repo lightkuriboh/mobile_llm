@@ -6,6 +6,8 @@ enum Problem {
   verificationFailed,
   downloadFailed,
   invalidWeightFile,
+  invalidLoraAdapter,
+  loraUnavailable,
   importFailed,
   installModelFirst,
   projectorRequired,

@@ -134,3 +134,14 @@ MTP is off by default. The switch is available for these two LiteRT catalog entr
 Compare runs on the same device using the same model, prompt, context, output limit and actual compute backend. Warm up both modes, then record several runs per mode. Open **Inference statistics**, select **By model** or **By compute backend**, and filter by **MTP requested on** or **MTP requested off**. Compare decode tokens per second separately from total latency. The filter records the app's request. Native draft acceptance counters are unavailable in this integration.
 
 For a native text smoke test, select `e2bLite` or `e4bLite` with `--dart-define=PROBE_MODEL=e2bLite` and add `--dart-define=PROBE_TEXT_ONLY=true`. Build once with `--dart-define=PROBE_MTP=false` and once with `--dart-define=PROBE_MTP=true`. Use `--dart-define=PROBE_BACKEND=gpu` on hardware that supports it. The probe reports the requested mode, actual backend, engine TTFT, decode rate and token counts when available.
+
+## Import and use a LoRA adapter
+
+Pocket Chat supports one active GGUF LoRA adapter per chat using llama.cpp on Android and iOS. You can keep multiple adapters installed per model card and switch between them. The app copies adapters locally and can use them offline.
+
+1. Get a standard little-endian GGUF v3 LoRA adapter trained for the exact base checkpoint on your model card. Gemma 4 E2B and E4B need their own adapters. The same applies to Qwen variants and different fine-tunes. If your adapter is in PEFT format, use the upstream converter with the matching base model configuration. [llama.cpp LoRA converter](https://github.com/ggml-org/llama.cpp/blob/master/convert_lora_to_gguf.py)
+2. Open **Models**, find the llama.cpp model card and choose **LoRA adapters → Import adapter**. Pick the `.gguf` file from your device. Each file can be up to 512 MiB. The app checks the adapter type and model architecture. llama.cpp checks the tensor names and shapes when it loads the adapter.
+3. Select the adapter under **Defaults** for new chats, or **Chat settings** for the current chat. Tap **Save** and send a message to apply it. Choose **No adapter** to return to base-model inference.
+4. Use **LoRA adapters** on that model card to remove an adapter. If an existing chat or default profile still selects it, reimport the same file or select a different adapter.
+
+The adapter selection is available on llama.cpp model cards. Use the LiteRT Gemma 4 entries for the app’s MTP feature. [Flutter Edge AI llama.cpp connector](https://flutteredge.ai/docs/llama)

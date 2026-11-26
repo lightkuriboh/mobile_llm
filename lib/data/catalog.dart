@@ -47,6 +47,8 @@ class ChatModel {
   InferenceEngine get engine => format.engine;
   final bool embeddedVision, supportsMtp;
 
+  bool get supportsLora => format == ModelFormat.gguf;
+
   bool? mtpRequest(bool requested) => supportsMtp ? requested : null;
   final String? edition;
 

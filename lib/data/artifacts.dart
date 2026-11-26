@@ -5,9 +5,14 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show ChangeNotifier, debugPrint;
 import 'package:flutter/services.dart';
+// The pinned llama.cpp SDK has a bounded GGUF reader but does not export it.
+// ignore: implementation_imports
+import 'package:llamadart/src/core/image/image_model_classifier.dart';
 
 import '../application/app_problem.dart';
 import 'catalog.dart';
+
+typedef LoraAdapter = ({String id, String label});
 
 class ArtifactStore extends ChangeNotifier {
   ArtifactStore(this.root) {
@@ -21,6 +26,10 @@ class ArtifactStore extends ChangeNotifier {
   final Directory root;
   static const channel = MethodChannel('pocket/files');
   Artifact? current;
+  bool importingAdapter = false;
+  bool get isBusy => current != null || importingAdapter;
+  static final _adapterId = RegExp(r'^[0-9a-f]{64}$');
+  static const _maxAdapterBytes = 512 * 1024 * 1024;
   double progress = 0;
   HttpClient? _client;
   ReceivePort? _verification;
@@ -41,7 +50,7 @@ class ArtifactStore extends ChangeNotifier {
   int partialBytes(Artifact a) => _partial(a).statSync().size;
 
   void discardPartial(Artifact a) {
-    if (current != null) return;
+    if (isBusy) return;
     final stage = _partial(a);
     if (stage.existsSync()) stage.deleteSync();
     notifyListeners();
@@ -77,7 +86,7 @@ class ArtifactStore extends ChangeNotifier {
   }
 
   Future<void> install(Artifact a, {required bool download}) async {
-    if (current != null || has(a)) return;
+    if (isBusy || has(a)) return;
     final url = a.url;
     if (download && url == null) {
       throw const AppProblem(Problem.downloadFailed);
@@ -148,6 +157,115 @@ class ArtifactStore extends ChangeNotifier {
       current = null;
       notifyListeners();
     }
+  }
+
+  Directory _adapterDirectory(ChatModel model) =>
+      Directory('${root.path}/adapters/${model.id}');
+
+  File? adapterFile(ChatModel model, String id) {
+    if (!model.supportsLora || !_adapterId.hasMatch(id)) return null;
+    final file = File('${_adapterDirectory(model).path}/$id.gguf');
+    return file.existsSync() ? file : null;
+  }
+
+  Future<String?> _adapterName(ChatModel model, File file) async {
+    final input = await file.open();
+    try {
+      final header = await input.read(16);
+      if (header.length != 16) {
+        throw const FormatException('Truncated GGUF header');
+      }
+      final fields = ByteData.sublistView(header);
+      if (fields.getUint32(4, Endian.little) != 3 ||
+          fields.getUint64(8, Endian.little) <= 0) {
+        throw const FormatException('Expected GGUF v3 with adapter tensors');
+      }
+      final metadata = await readGgufMetadata((offset, length) async {
+        await input.setPosition(offset);
+        return input.read(length);
+      }, maxBytes: 1024 * 1024);
+      if (metadata['general.type'] != 'adapter' ||
+          metadata['adapter.type'] != 'lora' ||
+          metadata['general.architecture'] != model.family.name) {
+        throw const FormatException('Incompatible LoRA metadata');
+      }
+      final name = metadata['general.name'];
+      return name is String && name.trim().isNotEmpty ? name.trim() : null;
+    } finally {
+      await input.close();
+    }
+  }
+
+  Future<List<LoraAdapter>> adapters(ChatModel model) async {
+    final directory = _adapterDirectory(model);
+    if (!model.supportsLora || !await directory.exists()) return [];
+    final adapters = <LoraAdapter>[];
+    await for (final item in directory.list(followLinks: false)) {
+      final name = item.uri.pathSegments.last;
+      if (item is! File || !name.endsWith('.gguf')) continue;
+      final id = name.substring(0, name.length - 5);
+      if (!_adapterId.hasMatch(id)) continue;
+      try {
+        adapters.add((
+          id: id,
+          label: await _adapterName(model, item) ?? id.substring(0, 12),
+        ));
+      } on FormatException {
+        // Damaged files can be removed or replaced through the same UI.
+        adapters.add((id: id, label: id.substring(0, 12)));
+      }
+    }
+    return adapters..sort((a, b) => a.label.compareTo(b.label));
+  }
+
+  Future<void> importAdapter(ChatModel model) async {
+    if (isBusy) return;
+    if (!model.supportsLora) {
+      throw const AppProblem(Problem.loraUnavailable);
+    }
+    final stage = File('${root.path}/adapter.import');
+    importingAdapter = true;
+    _cancelled = false;
+    notifyListeners();
+    try {
+      final uri = await channel.invokeMethod<String>('pick');
+      if (uri == null || _cancelled) return;
+      await root.create(recursive: true);
+      if (_cancelled) return;
+      final id = await channel.invokeMethod<String>('copyAdapter', {
+        'uri': uri,
+        'destination': stage.path,
+        'bytes': _maxAdapterBytes,
+      });
+      if (_cancelled) return;
+      if (id == null || !_adapterId.hasMatch(id)) {
+        throw const AppProblem(Problem.verificationFailed);
+      }
+      await _adapterName(model, stage);
+      final directory = await _adapterDirectory(model).create(recursive: true);
+      if (!_cancelled) await stage.rename('${directory.path}/$id.gguf');
+    } on Object catch (error) {
+      if (_cancelled) return;
+      if (error is AppProblem || error is PlatformException) rethrow;
+      if (error is FormatException) {
+        throw const AppProblem(Problem.invalidLoraAdapter);
+      }
+      debugPrint(error.toString());
+      throw const AppProblem(Problem.importFailed);
+    } finally {
+      try {
+        if (await stage.exists()) await stage.delete();
+      } finally {
+        importingAdapter = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> removeAdapter(ChatModel model, String id) async {
+    if (isBusy) return;
+    await adapterFile(model, id)?.delete();
+    notifyListeners();
   }
 
   Future<String?> _verify(File stage) async {

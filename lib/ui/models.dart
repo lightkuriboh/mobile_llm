@@ -33,11 +33,135 @@ class ModelsView extends StatelessWidget {
     }
   }
 
+  Future<void> manageAdapters(
+    BuildContext context,
+    ChatModel model,
+  ) => showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (dialog) {
+      final strings = AppLocalizations.of(dialog);
+      String? importError;
+      return StatefulBuilder(
+        builder: (context, update) => ListenableBuilder(
+          listenable: files,
+          builder: (context, _) => PopScope(
+            canPop: !files.importingAdapter,
+            child: AlertDialog(
+              title: Text(strings.loraAdapters),
+              content: SizedBox(
+                width: 360,
+                child: FutureBuilder(
+                  future: files.adapters(model),
+                  builder: (context, snapshot) {
+                    if (snapshot.hasError) {
+                      return Text(localizedException(strings, snapshot.error!));
+                    }
+                    final adapters = snapshot.data;
+                    return SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(strings.loraImportHint),
+                          if (importError != null) Text(importError!),
+                          if (adapters == null || files.importingAdapter)
+                            const LinearProgressIndicator(),
+                          for (final adapter in adapters ?? <LoraAdapter>[])
+                            ListTile(
+                              title: Text(adapter.label),
+                              trailing: IconButton(
+                                tooltip: strings.remove,
+                                icon: const Icon(Icons.delete_outline),
+                                onPressed: files.isBusy
+                                    ? null
+                                    : () => act(dialog, () async {
+                                        final confirmed =
+                                            await showDialog<bool>(
+                                              context: dialog,
+                                              builder: (confirm) => AlertDialog(
+                                                title: Text(
+                                                  strings.removeLoraConfirm,
+                                                ),
+                                                actions: [
+                                                  TextButton(
+                                                    onPressed: () =>
+                                                        Navigator.pop(
+                                                          confirm,
+                                                          false,
+                                                        ),
+                                                    child: Text(strings.cancel),
+                                                  ),
+                                                  FilledButton(
+                                                    onPressed: () =>
+                                                        Navigator.pop(
+                                                          confirm,
+                                                          true,
+                                                        ),
+                                                    child: Text(strings.remove),
+                                                  ),
+                                                ],
+                                              ),
+                                            );
+                                        if (confirmed == true) {
+                                          await files.removeAdapter(
+                                            model,
+                                            adapter.id,
+                                          );
+                                        }
+                                      }),
+                              ),
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+              actions: [
+                if (files.importingAdapter)
+                  TextButton(
+                    onPressed: () => act(dialog, files.cancel),
+                    child: Text(strings.cancelTransfer),
+                  ),
+                TextButton(
+                  onPressed: files.importingAdapter
+                      ? null
+                      : () => Navigator.pop(dialog),
+                  child: Text(strings.done),
+                ),
+                FilledButton(
+                  onPressed: files.isBusy
+                      ? null
+                      : () async {
+                          update(() => importError = null);
+                          try {
+                            await files.importAdapter(model);
+                          } catch (error) {
+                            if (context.mounted) {
+                              update(
+                                () => importError = localizedException(
+                                  strings,
+                                  error,
+                                ),
+                              );
+                            }
+                          }
+                        },
+                  child: Text(strings.importLora),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
+  );
+
   Widget artifact(BuildContext context, Artifact a, String label) {
     final strings = AppLocalizations.of(context);
     final ready = files.has(a);
     final partial = files.partialBytes(a);
-    final enabled = files.current == null;
+    final enabled = !files.isBusy;
     final decimal = NumberFormat('0.00', strings.localeName);
     final size = '${decimal.format(a.bytes / 1073741824)} GiB';
     final downloaded = partial >= 1073741824
@@ -157,7 +281,7 @@ class ModelsView extends StatelessWidget {
                       spacing: 6,
                       children: [
                         FilledButton.tonal(
-                          onPressed: files.ready(m) && files.current == null
+                          onPressed: files.ready(m) && !files.isBusy
                               ? () => act(context, () => choose(m))
                               : null,
                           child: Text(strings.newChat),
@@ -166,6 +290,9 @@ class ModelsView extends StatelessWidget {
                           onPressed: () => act(context, () async {
                             final defaults =
                                 await db.savedDefaults(m.id) ?? factoryProfile;
+                            final adapters = m.supportsLora
+                                ? await files.adapters(m)
+                                : null;
                             if (!context.mounted) return;
                             final value = await editProfile(
                               context,
@@ -173,6 +300,7 @@ class ModelsView extends StatelessWidget {
                               strings.modelDefaults,
                               defaults: factoryProfile,
                               supportsMtp: m.supportsMtp,
+                              adapters: adapters,
                               execuTorch:
                                   m.engine == InferenceEngine.execuTorch,
                             );
@@ -182,7 +310,14 @@ class ModelsView extends StatelessWidget {
                           }),
                           child: Text(strings.defaults),
                         ),
-                        if (files.current == null &&
+                        if (m.supportsLora)
+                          TextButton(
+                            onPressed: files.isBusy
+                                ? null
+                                : () => manageAdapters(context, m),
+                            child: Text(strings.loraAdapters),
+                          ),
+                        if (!files.isBusy &&
                             (files.has(m.weights) ||
                                 (m.projector != null &&
                                     files.has(m.projector!)) ||

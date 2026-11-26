@@ -144,6 +144,39 @@ void main() {
     },
   );
 
+  test('changes per-chat LoRA without reloading weights', () async {
+    final id = 'a' * 64;
+    final adapter = File('${root.path}/adapters/${model.id}/$id.gguf');
+    await adapter.create(recursive: true);
+    await files.file(model.weights).create();
+    for (final (index, selected) in [id, null, id].indexed) {
+      final settings = Profile(loraId: selected);
+      expect(Profile.decode(settings.encode()).loraId, selected);
+      final pending = runtime
+          .answer(model, settings, [], 'Question', null)
+          .join();
+      while (engine.chats.length <= index) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      final chat = engine.chats.last;
+      await chat.started.future;
+      expect(
+        engine.settings?[#loraPath],
+        selected == null ? null : adapter.path,
+      );
+      chat.responses.add(edge.TextResponse('Answer'));
+      await chat.responses.close();
+      expect(await pending, 'Answer');
+    }
+    expect(loads, hasLength(1));
+    await adapter.delete();
+    await expectLater(
+      runtime.answer(model, Profile(loraId: id), [], 'Question', null),
+      emitsError(problem(Problem.loraUnavailable)),
+    );
+    expect(engine.chats, hasLength(3));
+  });
+
   test('requires a projector only for current or retained images', () async {
     await expectLater(
       runtime.answer(model, profile, [], 'Question', null),

@@ -4,7 +4,7 @@ Pocket Chat runs local text and image conversations with Gemma 4 and Qwen on And
 
 See the [Android operations guide](docs/operations.md) and [iOS operations guide](docs/ios-operations.md) for setup, configuration, and troubleshooting.
 
-Configure [Gemma 4 speculative decoding (MTP)](docs/operations.md#configure-gemma-4-speculative-decoding) on Android or iOS.
+Configure [Gemma 4 speculative decoding (MTP)](docs/operations.md#configure-gemma-4-speculative-decoding) or [import a GGUF LoRA adapter](docs/operations.md#import-and-use-a-lora-adapter) on Android or iOS.
 
 ## Run on Android
 

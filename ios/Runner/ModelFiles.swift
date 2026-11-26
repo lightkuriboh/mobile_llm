@@ -50,17 +50,19 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
       let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: false)
       picker.delegate = self
       presenter.present(picker, animated: true)
-    case "copy":
+    case "copy", "copyAdapter":
+      let isAdapter = call.method == "copyAdapter"
       guard transfer == nil,
         let arguments = call.arguments as? [String: Any],
         let source = selectedURL, arguments["uri"] as? String == source.absoluteString,
         let path = arguments["destination"] as? String,
-        let sha = arguments["sha"] as? String,
+        isAdapter || arguments["sha"] is String,
         let bytes = arguments["bytes"] as? NSNumber
       else {
         reply(FlutterError(code: "importFailed", message: nil, details: nil))
         return
       }
+      let sha = isAdapter ? nil : arguments["sha"] as? String
       selectedURL = nil
       let destination = URL(fileURLWithPath: path)
       let alternate: (size: Int64, digest: String)?
@@ -73,23 +75,27 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
       let job = Transfer()
       transfer = job
       worker.async { [self] in
-        let failureCode: String?
+        let response: Any?
         do {
-          try job.copy(
+          let actual = try job.copy(
             source, to: destination, size: bytes.int64Value, digest: sha, alternate: alternate
           ) { count in
             DispatchQueue.main.async { self.channel?.invokeMethod("progress", arguments: count) }
           }
-          failureCode = nil
-        } catch Transfer.Failure.invalidFile {
-          failureCode = "invalidWeightFile"
+          response = isAdapter ? actual : nil
         } catch {
-          failureCode = "importFailed"
+          try? FileManager.default.removeItem(at: destination)
+          let code: String
+          if case Transfer.Failure.invalidFile = error {
+            code = isAdapter ? "invalidLoraAdapter" : "invalidWeightFile"
+          } else {
+            code = "importFailed"
+          }
+          response = FlutterError(code: code, message: nil, details: nil)
         }
-        if failureCode != nil { try? FileManager.default.removeItem(at: destination) }
         DispatchQueue.main.async {
           self.transfer = nil
-          reply(failureCode.map { FlutterError(code: $0, message: nil, details: nil) })
+          reply(response)
         }
       }
     case "cancel":
@@ -130,15 +136,15 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
     }
 
     func copy(
-      _ source: URL, to destination: URL, size: Int64, digest: String,
+      _ source: URL, to destination: URL, size: Int64, digest: String?,
       alternate: (size: Int64, digest: String)? = nil,
       progress: (Int64) -> Void
-    ) throws {
+    ) throws -> String {
       let scoped = source.startAccessingSecurityScopedResource()
       defer { if scoped { source.stopAccessingSecurityScopedResource() } }
       var coordinationError: NSError?
       let coordinator = NSFileCoordinator()
-      var outcome: Result<Void, Error> = .failure(Failure.readFailed)
+      var outcome: Result<String, Error> = .failure(Failure.readFailed)
       coordinator.coordinate(readingItemAt: source, options: [], error: &coordinationError) { url in
         outcome = Result {
           try checkCancellation()
@@ -166,14 +172,17 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
           }
           try checkCancellation()
           let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
-          let primaryMatch = count == size && actual == digest
-          let alternateMatch = count == alternate?.size && actual == alternate?.digest
-          guard primaryMatch || alternateMatch else { throw Failure.invalidFile }
+          if let digest {
+            let primaryMatch = count == size && actual == digest
+            let alternateMatch = count == alternate?.size && actual == alternate?.digest
+            guard primaryMatch || alternateMatch else { throw Failure.invalidFile }
+          }
           try output.synchronize()
+          return actual
         }
       }
       if let coordinationError { throw coordinationError }
-      try outcome.get()
+      return try outcome.get()
     }
   }
 }

@@ -16,6 +16,8 @@ String localizedProblem(
   Problem.verificationFailed => strings.verificationFailed,
   Problem.downloadFailed => strings.downloadFailed,
   Problem.invalidWeightFile => strings.invalidWeightFile,
+  Problem.invalidLoraAdapter => strings.invalidLoraAdapter,
+  Problem.loraUnavailable => strings.loraUnavailable,
   Problem.importFailed => strings.importFailed,
   Problem.installModelFirst when model != null => strings.installModelFirst(
     model,

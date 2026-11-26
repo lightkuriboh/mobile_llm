@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
@@ -44,6 +46,129 @@ void main() {
     await server.close(force: true);
     store.dispose();
     await root.delete(recursive: true);
+  });
+
+  List<int> adapterHeader({
+    String architecture = 'qwen3',
+    String type = 'adapter',
+    bool named = true,
+  }) {
+    final header = BytesBuilder()..add(ascii.encode('GGUF'));
+    void number(int value, int bytes) {
+      final encoded = ByteData(8)..setUint64(0, value, Endian.little);
+      header.add(encoded.buffer.asUint8List(0, bytes));
+    }
+
+    void string(String value) {
+      final encoded = utf8.encode(value);
+      number(encoded.length, 8);
+      header.add(encoded);
+    }
+
+    final metadata = {
+      'general.architecture': architecture,
+      'general.type': type,
+      'adapter.type': 'lora',
+      if (named) 'general.name': '  Vietnamese QA  ',
+    };
+    number(3, 4);
+    number(2, 8);
+    number(metadata.length, 8);
+    for (final entry in metadata.entries) {
+      string(entry.key);
+      number(8, 4);
+      string(entry.value);
+    }
+    return header.takeBytes();
+  }
+
+  void mockAdapter(List<int> data, {String? digest}) {
+    platform((call) async {
+      if (call.method == 'pick') return 'content://provider/adapter';
+      if (call.method != 'copyAdapter') return null;
+      final args = call.arguments as Map;
+      expect(args['sha'], isNull);
+      expect(args['bytes'], 512 * 1024 * 1024);
+      await File(args['destination'] as String).writeAsBytes(data);
+      return digest ?? sha256.convert(data).toString();
+    });
+  }
+
+  test('scopes, deduplicates and removes imported adapters by model', () async {
+    final data = adapterHeader();
+    final id = sha256.convert(data).toString();
+    mockAdapter(data);
+    await store.importAdapter(qwen3);
+    await store.importAdapter(qwen3);
+    expect(await store.adapters(qwen3), [(id: id, label: 'Vietnamese QA')]);
+    expect(await store.adapters(qwen35), isEmpty);
+    expect(await store.adapters(qwen3ExecuTorch), isEmpty);
+    expect(store.adapterFile(qwen35, id), isNull);
+    expect(store.adapterFile(qwen3, '../$id'), isNull);
+    expect(await store.adapterFile(qwen3, id)?.readAsBytes(), data);
+    await store.adapterFile(qwen3, id)!.writeAsBytes([]);
+    expect(await store.adapters(qwen3), [(id: id, label: id.substring(0, 12))]);
+    await store.importAdapter(qwen3);
+    expect(await store.adapters(qwen3), [(id: id, label: 'Vietnamese QA')]);
+    await store.removeAdapter(qwen3, id);
+    expect(store.adapterFile(qwen3, id), isNull);
+  });
+
+  test('rejects bad adapters and preserves installed data', () async {
+    for (final data in [
+      [1, 2, 3],
+      adapterHeader(architecture: 'qwen35'),
+      adapterHeader(type: 'model'),
+    ]) {
+      mockAdapter(data);
+      await expectLater(
+        store.importAdapter(qwen3),
+        throwsA(problem(Problem.invalidLoraAdapter)),
+      );
+      expect(await store.adapters(qwen3), isEmpty);
+      expect(store.isBusy, false);
+      expect(await File('${root.path}/adapter.import').exists(), false);
+    }
+    mockAdapter(adapterHeader(), digest: 'bad-id');
+    await expectLater(
+      store.importAdapter(qwen3),
+      throwsA(problem(Problem.verificationFailed)),
+    );
+    await expectLater(
+      store.importAdapter(qwen3ExecuTorch),
+      throwsA(problem(Problem.loraUnavailable)),
+    );
+    final data = adapterHeader(named: false);
+    mockAdapter(data);
+    await store.importAdapter(qwen3);
+    final id = sha256.convert(data).toString();
+    expect(await store.adapters(qwen3), [(id: id, label: id.substring(0, 12))]);
+  });
+
+  test('cancelled adapter copy leaves no staged or installed files', () async {
+    final started = Completer<void>();
+    final resume = Completer<void>();
+    platform((call) async {
+      if (call.method == 'pick') return 'content://provider/adapter';
+      if (call.method != 'copyAdapter') return null;
+      final args = call.arguments as Map;
+      await File(args['destination'] as String).writeAsBytes([1, 2, 3]);
+      started.complete();
+      await resume.future;
+      throw PlatformException(code: 'importFailed');
+    });
+    final pending = store.importAdapter(qwen3);
+    await started.future;
+    expect(store.importingAdapter, true);
+    await store.importAdapter(qwen3);
+    await store.install(artifact(), download: false);
+    expect(store.current, isNull);
+    await store.cancel();
+    resume.complete();
+    await pending;
+    expect(store.isBusy, false);
+    expect(await store.adapters(qwen3), isEmpty);
+    expect(await File('${root.path}/adapter.import').exists(), false);
   });
 
   test(

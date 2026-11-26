@@ -11,6 +11,7 @@ class Profile {
   final int topK, window, output;
   final int? seed;
   final bool speculativeDecoding;
+  final String? loraId;
   const Profile({
     this.prompt = 'Answer clearly. Reply in the language the user uses unless asked otherwise. Describe what you can see in attached images.',
     this.temperature = 1,
@@ -21,6 +22,7 @@ class Profile {
     this.backend = 'cpu',
     this.seed,
     this.speculativeDecoding = false,
+    this.loraId,
   });
   String encode() => jsonEncode({
     'prompt': prompt,
@@ -32,6 +34,7 @@ class Profile {
     'backend': backend,
     'seed': seed,
     'speculativeDecoding': speculativeDecoding,
+    if (loraId != null) 'loraId': loraId,
   });
   factory Profile.decode(String raw) {
     final m = jsonDecode(raw);
@@ -45,6 +48,7 @@ class Profile {
       backend: m['backend'],
       seed: m['seed'],
       speculativeDecoding: m['speculativeDecoding'] == true,
+      loraId: m['loraId'] as String?,
     );
   }
 }

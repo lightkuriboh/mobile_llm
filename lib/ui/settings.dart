@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
+import '../data/artifacts.dart';
 import '../data/chat_store.dart';
 import '../l10n/app_localizations.dart';
 
@@ -11,9 +12,11 @@ Future<Profile?> editProfile(
   Profile defaults = const Profile(),
   bool execuTorch = false,
   bool supportsMtp = false,
+  List<LoraAdapter>? adapters,
 }) => showDialog<Profile>(
   context: context,
-  builder: (_) => _Editor(initial, title, defaults, execuTorch, supportsMtp),
+  builder: (_) =>
+      _Editor(initial, title, defaults, execuTorch, supportsMtp, adapters),
 );
 
 class _Editor extends StatefulWidget {
@@ -23,8 +26,10 @@ class _Editor extends StatefulWidget {
     this.defaults,
     this.execuTorch,
     this.supportsMtp,
+    this.adapters,
   );
   final bool execuTorch, supportsMtp;
+  final List<LoraAdapter>? adapters;
   final Profile profile, defaults;
   final String title;
   @override
@@ -50,6 +55,7 @@ class _EditorState extends State<_Editor> {
       .toList();
   late String backend = p.backend;
   late bool speculativeDecoding = p.speculativeDecoding;
+  late String loraId = p.loraId ?? '';
 
   double? parseDecimal(String value) =>
       double.tryParse(value.trim().replaceAll(',', '.'));
@@ -93,6 +99,7 @@ class _EditorState extends State<_Editor> {
       strings.outputLimit,
       strings.seed,
     ];
+    final adapters = widget.adapters;
     return AlertDialog(
       title: Text(widget.title),
       content: Form(
@@ -121,6 +128,31 @@ class _EditorState extends State<_Editor> {
                   onChanged: (enabled) =>
                       setState(() => speculativeDecoding = enabled),
                 ),
+              if (adapters != null)
+                DropdownButtonFormField<String>(
+                  key: ValueKey(loraId),
+                  initialValue: loraId,
+                  isExpanded: true,
+                  decoration: InputDecoration(labelText: strings.loraAdapter),
+                  items: [
+                    DropdownMenuItem(value: '', child: Text(strings.noLora)),
+                    for (final adapter in adapters)
+                      DropdownMenuItem(
+                        value: adapter.id,
+                        child: Text(
+                          adapter.label,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    if (loraId.isNotEmpty &&
+                        !adapters.any((a) => a.id == loraId))
+                      DropdownMenuItem(
+                        value: loraId,
+                        child: Text(strings.missingLora),
+                      ),
+                  ],
+                  onChanged: (id) => setState(() => loraId = id!),
+                ),
               if (!widget.execuTorch)
                 DropdownButtonFormField(
                   key: ValueKey(backend),
@@ -147,6 +179,7 @@ class _EditorState extends State<_Editor> {
             setState(() {
               backend = defaults.backend;
               speculativeDecoding = defaults.speculativeDecoding;
+              loraId = defaults.loraId ?? '';
             });
           },
           child: Text(strings.useDefaults),
@@ -170,6 +203,7 @@ class _EditorState extends State<_Editor> {
                 seed: int.tryParse(fields[6].text.trim()),
                 backend: widget.execuTorch ? 'cpu' : backend,
                 speculativeDecoding: widget.supportsMtp && speculativeDecoding,
+                loraId: adapters != null && loraId.isNotEmpty ? loraId : null,
               ),
             );
           },

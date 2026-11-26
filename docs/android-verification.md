@@ -40,3 +40,7 @@ Qwen3.5 incorrectly answered Ho Chi Minh City to the capital question on both em
 ## ExecuTorch text probe
 
 On 27 November 2026, the Qwen3 0.6B XNNPACK model and tokenizer matched the published checksums. The native app adapter generated “Thủ đô của Việt Nam là Hà Nội.” on the Android ARM64 emulator with airplane mode enabled and Wi-Fi off, and on the iPhone 16 Pro simulator on iOS 18.4. Both reported XNNPACK. The Android ARM64 release and ARM64 iOS simulator app also built. This was a single text turn. The statistics units, database migration, engine switching and grouped UI passed 35 Flutter tests with 92.09% line coverage. Physical device performance remains unmeasured.
+
+## LoRA sideload smoke test
+
+On 27 November 2026, the Android arm64 emulator imported a synthetic rank-one GGUF adapter via the system document picker. The Vietnamese UI showed its metadata name and allowed it to be selected in Chat settings. Qwen3 0.6B completed a CPU reply with airplane mode on and Wi-Fi off. The adapter tensors were zero-valued. Trained-adapter behavior and performance remain unmeasured.

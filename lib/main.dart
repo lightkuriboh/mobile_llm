@@ -354,6 +354,9 @@ class _HomeState extends State<_Home> {
 
   Future<void> settings() async {
     final defaults = await db.savedDefaults(model.id) ?? factoryProfile;
+    final adapters = model.supportsLora
+        ? await app.files.adapters(model)
+        : null;
     if (!mounted) return;
     final value = await editProfile(
       context,
@@ -362,6 +365,7 @@ class _HomeState extends State<_Home> {
       defaults: defaults,
       execuTorch: model.engine == InferenceEngine.execuTorch,
       supportsMtp: model.supportsMtp,
+      adapters: adapters,
     );
     if (value != null) {
       if (chat != null) await db.saveSettings(chat!, value);
@@ -411,7 +415,7 @@ class _HomeState extends State<_Home> {
 
   @override
   Widget build(BuildContext context) {
-    final locked = busy || working || app.files.current != null;
+    final locked = busy || working || app.files.isBusy;
     final installed = tab == 0
         ? catalog.where(app.files.ready).toList()
         : const <ChatModel>[];
@@ -681,7 +685,7 @@ class _HomeState extends State<_Home> {
       bottomNavigationBar: NavigationBar(
         selectedIndex: tab,
         onDestinationSelected: (i) {
-          if (!busy && !working && app.files.current == null) {
+          if (!busy && !working && !app.files.isBusy) {
             setState(() => tab = i);
           }
         },

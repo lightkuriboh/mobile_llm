@@ -494,7 +494,7 @@ packages:
     source: hosted
     version: "0.19.1+4"
   llamadart:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: llamadart
       sha256: "391a0c09e7965e1d04b74458a3aa3eb0d30f95587b4e830df2e7a43e8d61ff85"

@@ -85,4 +85,46 @@ void main() {
       expect(result?.speculativeDecoding, true);
     },
   );
+  testWidgets('selects a LoRA adapter and can clear a missing selection', (
+    tester,
+  ) async {
+    Profile result = const Profile(loraId: 'removed');
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () async {
+                result = (await editProfile(
+                  context,
+                  result,
+                  'Chat settings',
+                  adapters: [(id: 'installed', label: 'Vietnamese QA')],
+                ))!;
+              },
+              child: const Text('Edit'),
+            ),
+          ),
+        ),
+      ),
+    );
+    Future<void> choose(String current, String next) async {
+      await tester.tap(find.text('Edit'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text(current));
+      await tester.tap(find.text(current));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(next).last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+    }
+
+    await choose('Missing adapter', 'Vietnamese QA');
+    expect(result.loraId, 'installed');
+    await choose('Vietnamese QA', 'No adapter');
+    expect(result.loraId, isNull);
+  });
 }

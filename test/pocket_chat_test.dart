@@ -115,6 +115,38 @@ class Harness {
 }
 
 void main() {
+  testWidgets('manages installed LoRA adapters and displays import errors', (
+    tester,
+  ) async {
+    final h = Harness(tester)..installFixtureModel();
+    final id = 'a' * 64;
+    final path = '${h.files.root.path}/adapters/${catalog.first.id}/$id.gguf';
+    final adapter = File(path)..createSync(recursive: true);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(ArtifactStore.channel, (call) async {
+      if (call.method == 'pick') return 'content://provider/adapter';
+      throw PlatformException(code: 'invalidLoraAdapter');
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(ArtifactStore.channel, null);
+    });
+    await h.mount();
+    await h.label('Models');
+    await h.tap(find.text('LoRA adapters').first);
+    expect(find.text(id.substring(0, 12)), findsOneWidget);
+    await h.label('Import adapter');
+    expect(
+      find.text(
+        'Choose a compatible GGUF LoRA adapter that is at most 512 MiB.',
+      ),
+      findsOneWidget,
+    );
+    await h.icon('Remove');
+    await h.label('Remove');
+    expect(adapter.existsSync(), false);
+    await h.label('Done');
+  });
+
   testWidgets('opens the recorded attempts and groups inference results', (
     tester,
   ) async {
