@@ -17,6 +17,7 @@ import 'package:mobile_llm_app/ui/language.dart';
 class ScriptedRuntime implements ChatRuntime {
   StreamController<String>? pending;
   final questions = <String>[];
+  final profiles = <Profile>[];
   final images = <String?>[];
   bool fail = false;
   bool hold = false;
@@ -31,6 +32,7 @@ class ScriptedRuntime implements ChatRuntime {
     String? image,
   ) {
     questions.add(text);
+    profiles.add(profile);
     images.add(image);
     if (fail) return Stream.error(const AppProblem(Problem.promptTooLong));
     if (!hold) return Stream.value('Blue square');
@@ -110,6 +112,45 @@ class Harness {
 }
 
 void main() {
+  testWidgets('a staged first download can be discarded after reopening', (
+    tester,
+  ) async {
+    final h = Harness(tester);
+    h.files.root.createSync();
+    final stage = File('${h.files.file(catalog.first.weights).path}.download')
+      ..writeAsBytesSync(List.filled(1048576, 0));
+    await h.mount();
+    expect(find.textContaining('1.00 MiB downloaded'), findsOneWidget);
+    expect(find.byTooltip('Resume download'), findsOneWidget);
+    await h.icon('Discard download');
+    await h.label('Cancel');
+    expect(stage.existsSync(), true);
+    await h.icon('Discard download');
+    await h.label('Discard download');
+    expect(stage.existsSync(), false);
+    expect(find.byTooltip('Resume download'), findsNothing);
+  });
+
+  testWidgets('reopening from History uses the most recently saved settings', (
+    tester,
+  ) async {
+    final h = Harness(tester)..installFixtureModel();
+    await h.mount();
+    await h.type('First question');
+    await h.icon('Send');
+    await h.icon('Chat settings');
+    await tester.enterText(
+      find.byType(TextFormField).first,
+      'Hãy trả lời bằng tiếng Việt.',
+    );
+    await h.label('Save');
+    await h.label('History');
+    await h.label('First question');
+    await h.type('Follow-up question');
+    await h.icon('Send');
+    expect(h.engine.profiles.last.prompt, 'Hãy trả lời bằng tiếng Việt.');
+  });
+
   testWidgets(
     'first launch shows model management and changes the UI language',
     (tester) async {

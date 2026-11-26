@@ -105,33 +105,31 @@ void main() {
     await root.delete(recursive: true);
   });
 
-  test(
-    'rejects missing models and projectors without opening the native engine',
-    () async {
-      await expectLater(
-        runtime.answer(model, profile, [], 'Question', null),
-        emitsError(problem(Problem.installModelFirst)),
-      );
-      await files.file(model.weights).create();
-      await expectLater(
-        runtime.answer(model, profile, [], 'Question', 'photo.png'),
-        emitsError(problem(Problem.projectorRequired)),
-      );
-      await expectLater(
-        runtime.answer(
-          model,
-          profile,
-          [(question: 'Photo', image: 'photo.png', answer: 'Previous')],
-          'Question',
-          null,
-        ),
-        emitsError(problem(Problem.projectorRequired)),
-      );
-      expect(loads, isEmpty);
-    },
-  );
+  test('requires a projector only for current or retained images', () async {
+    await expectLater(
+      runtime.answer(model, profile, [], 'Question', null),
+      emitsError(problem(Problem.installModelFirst)),
+    );
+    await files.file(model.weights).create();
+    await expectLater(
+      runtime.answer(model, profile, [], 'Question', 'photo.png'),
+      emitsError(problem(Problem.projectorRequired)),
+    );
+    expect(loads, isEmpty);
+    await expectLater(
+      runtime.answer(
+        model,
+        profile,
+        [(question: 'Photo', image: 'photo.png', answer: 'Previous')],
+        'Question',
+        null,
+      ),
+      emitsError(problem(Problem.projectorRequired)),
+    );
+    expect(loads, [(model, profile, false)]);
+  });
 
-  test('loads the model once, prunes older turns, replays image and passes sampler settings', () async {
+  test('prunes older turns, loads vision for replay and reuses it', () async {
     await files.file(model.weights).create();
     final photo = await files.file(model.projector!).writeAsBytes([1, 2, 3]);
     final pending = runtime
@@ -146,15 +144,15 @@ void main() {
           null,
         )
         .toList();
-    while (engine.chats.isEmpty) {
+    while (engine.chats.length < 2) {
       await Future<void>.delayed(Duration.zero);
     }
-    final chat = engine.chats.single;
+    final chat = engine.chats.last;
     await chat.started.future;
     chat.responses.add(edge.TextResponse('Xanh'));
     await chat.responses.close();
     expect(await pending, ['Xanh']);
-    expect(loads, [(model, profile, true)]);
+    expect(loads, [(model, profile, false), (model, profile, true)]);
     expect(engine.settings?[#randomSeed], 7);
     expect(engine.settings?[#systemInstruction], profile.prompt);
     expect(chat.history!.map((m) => m.text), ['Photo', 'Blue']);
@@ -166,7 +164,7 @@ void main() {
     final next = runtime
         .answer(model, profile, [], 'What?', photo.path)
         .toList();
-    while (engine.chats.length < 2) {
+    while (engine.chats.length < 3) {
       await Future<void>.delayed(Duration.zero);
     }
     final nextChat = engine.chats.last;
@@ -177,8 +175,45 @@ void main() {
     await nextChat.responses.close();
     expect(await next, isEmpty);
     expect(nextChat.session.stops, 1);
-    expect(loads, hasLength(1));
+    expect(loads, hasLength(2));
   });
+
+  test(
+    'text stays text-only when an old image is pruned and settings change',
+    () async {
+      await files.file(model.weights).create();
+      await files.file(model.projector!).create();
+      const changed = Profile(
+        prompt: 'Answer in Vietnamese',
+        window: 480,
+        output: 72,
+        temperature: .5,
+      );
+      final history = [
+        (question: 'Old photo', image: 'old.png', answer: 'x' * 80),
+      ];
+      for (final (index, settings) in [profile, changed].indexed) {
+        final pending = runtime
+            .answer(model, settings, history, 'Question', null)
+            .toList();
+        while (engine.chats.length <= index) {
+          await Future<void>.delayed(Duration.zero);
+        }
+        final chat = engine.chats.last;
+        await chat.started.future;
+        expect(chat.history, isNull);
+        expect(engine.settings?[#supportImage], false);
+        expect(engine.settings?[#temperature], settings.temperature);
+        expect(engine.settings?[#systemInstruction], settings.prompt);
+        expect(engine.settings?[#maxOutputTokens], settings.output);
+        chat.responses.add(edge.TextResponse('Xanh'));
+        await chat.responses.close();
+        expect(await pending, ['Xanh']);
+      }
+      expect(loads, [(model, profile, false)]);
+      expect(engine.closes, 0);
+    },
+  );
 
   test(
     'rejects an oversized prompt and releases failed model resources',

@@ -76,6 +76,10 @@ class ChatStore extends GeneratedDatabase {
   );
   Future<List<QueryRow>> chats() =>
       customSelect('SELECT * FROM chats ORDER BY updated DESC,id DESC').get();
+  Future<QueryRow> chatById(int id) => customSelect(
+    'SELECT * FROM chats WHERE id=?',
+    variables: [Variable(id)],
+  ).getSingle();
   Future<List<QueryRow>> turns(int id) => customSelect(
     'SELECT t.*, a.id AS attempt,a.answer,a.status,a.error FROM turns t JOIN attempts a ON a.turn=t.id WHERE chat=? ORDER BY t.id,a.id',
     variables: [Variable(id)],

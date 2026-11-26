@@ -159,7 +159,7 @@ class _HomeState extends State<_Home> {
       }
       chats = await db.chats();
       if (chats.isNotEmpty) {
-        await open(chats.first);
+        await open(chats.first.read<int>('id'));
       } else if (catalog.any((m) => app.files.has(m.weights))) {
         await newChat(catalog.firstWhere((m) => app.files.has(m.weights)));
       }
@@ -218,9 +218,10 @@ class _HomeState extends State<_Home> {
     refresh();
   }
 
-  Future<void> open(QueryRow row) async {
+  Future<void> open(int id) async {
+    final row = await db.chatById(id);
     await clearDraft();
-    chat = row.read<int>('id');
+    chat = id;
     model = catalog.firstWhere((m) => m.id == row.read<String>('model'));
     profile = Profile.decode(row.read<String>('settings'));
     turns = await db.turns(chat!);
@@ -479,7 +480,7 @@ class _HomeState extends State<_Home> {
                                 )
                                 .label,
                           ),
-                          onTap: () => guard(() => open(r)),
+                          onTap: () => guard(() => open(r.read<int>('id'))),
                           trailing: PopupMenuButton<String>(
                             onSelected: (a) => guard(() => manage(r, a)),
                             itemBuilder: (_) => [

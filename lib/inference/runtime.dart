@@ -37,7 +37,8 @@ class LocalRuntime implements ChatRuntime {
   final ArtifactStore files;
   edge.InferenceModel? _model;
   edge.InferenceChat? _chat;
-  String? _key, _projector;
+  ({String model, int window, String backend, bool vision})? _key;
+  String? _projector;
   bool _stopped = false, _initialized = false;
   String? get backend => _model?.activeBackend?.name;
   Future<void> _init() async {
@@ -103,6 +104,35 @@ class LocalRuntime implements ChatRuntime {
           isUser: true,
         );
 
+  Future<edge.InferenceChat?> _openChat(
+    ChatModel model,
+    Profile profile,
+    bool vision,
+  ) async {
+    final key = (
+      model: model.id,
+      window: profile.window,
+      backend: profile.backend,
+      vision: vision,
+    );
+    if (_key != key) {
+      await release();
+      if (_stopped) return null;
+      _model = await _loadModel(model, profile, vision);
+      _key = key;
+    }
+    if (_stopped) return null;
+    return _chat = await _model!.openChat(
+      systemInstruction: profile.prompt,
+      temperature: profile.temperature,
+      topP: profile.topP,
+      topK: profile.topK,
+      randomSeed: profile.seed,
+      maxOutputTokens: profile.output,
+      supportImage: vision,
+    );
+  }
+
   @override
   Stream<String> answer(
     ChatModel model,
@@ -112,30 +142,26 @@ class LocalRuntime implements ChatRuntime {
     String? image,
   ) async* {
     _stopped = false;
-    final vision = files.vision(model);
     if (!files.has(model.weights)) {
       throw const AppProblem(Problem.installModelFirst);
     }
-    if (!vision && (image != null || history.any((t) => t.image != null))) {
+    if (image != null && !files.vision(model)) {
       throw const AppProblem(Problem.projectorRequired);
     }
-    final key = '${model.id}:${profile.encode()}:$vision';
+    // A loaded vision model can also tokenize history. On a cold text
+    // follow-up, use the text model to find out which images still fit.
+    final startWithVision =
+        model.isLiteRt ||
+        image != null ||
+        (_key?.model == model.id &&
+            _key?.window == profile.window &&
+            _key?.backend == profile.backend &&
+            _key?.vision == true &&
+            files.vision(model) &&
+            history.any((turn) => turn.image != null));
     try {
-      if (_key != key) {
-        await release();
-        _model = await _loadModel(model, profile, vision);
-        _key = key;
-      }
-      if (_stopped) return;
-      final chat = _chat = await _model!.openChat(
-        systemInstruction: profile.prompt,
-        temperature: profile.temperature,
-        topP: profile.topP,
-        topK: profile.topK,
-        randomSeed: profile.seed,
-        maxOutputTokens: profile.output,
-        supportImage: vision,
-      );
+      var chat = await _openChat(model, profile, startWithVision);
+      if (chat == null || _stopped) return;
       var remaining =
           profile.window -
           profile.output -
@@ -153,6 +179,18 @@ class LocalRuntime implements ChatRuntime {
             (turn.image == null ? 0 : 256);
         if (remaining < 0) break;
         retained.add(turn);
+      }
+      final needsVision =
+          model.isLiteRt ||
+          image != null ||
+          retained.any((turn) => turn.image != null);
+      if (needsVision && !files.vision(model)) {
+        throw const AppProblem(Problem.projectorRequired);
+      }
+      if (_stopped) return;
+      if (needsVision != startWithVision) {
+        chat = await _openChat(model, profile, needsVision);
+        if (chat == null || _stopped) return;
       }
       final replay = <edge.Message>[];
       for (final t in retained.reversed) {
