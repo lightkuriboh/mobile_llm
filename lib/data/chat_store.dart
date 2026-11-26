@@ -44,7 +44,23 @@ class Profile {
 }
 
 class ChatStore extends GeneratedDatabase {
-  ChatStore(super.executor);
+  ChatStore(super.executor, {this.mediaDirectory});
+
+  final String? mediaDirectory;
+
+  String? _storedImage(String? image) {
+    final directory = mediaDirectory;
+    if (image == null || directory == null) return image;
+    // Existing rows may contain an absolute path from an earlier app version.
+    return image.split('/').last;
+  }
+
+  String? _imagePath(String? image) {
+    final directory = mediaDirectory;
+    if (image == null || directory == null) return image;
+    return '$directory/${image.split('/').last}';
+  }
+
   @override
   int get schemaVersion => 1;
   @override
@@ -80,10 +96,31 @@ class ChatStore extends GeneratedDatabase {
     'SELECT * FROM chats WHERE id=?',
     variables: [Variable(id)],
   ).getSingle();
-  Future<List<QueryRow>> turns(int id) => customSelect(
-    'SELECT t.*, a.id AS attempt,a.answer,a.status,a.error FROM turns t JOIN attempts a ON a.turn=t.id WHERE chat=? ORDER BY t.id,a.id',
-    variables: [Variable(id)],
-  ).get();
+  Future<List<QueryRow>> turns(int id) async {
+    final rows = await customSelect(
+      'SELECT t.*, a.id AS attempt,a.answer,a.status,a.error FROM turns t JOIN attempts a ON a.turn=t.id WHERE chat=? ORDER BY t.id,a.id',
+      variables: [Variable(id)],
+    ).get();
+    if (mediaDirectory == null) return rows;
+    return [
+      for (final row in rows)
+        QueryRow({
+          ...row.data,
+          'image': _imagePath(row.readNullable<String>('image')),
+        }, this),
+    ];
+  }
+
+  Future<Set<String>> referencedImages() async {
+    final rows = await customSelect(
+      'SELECT DISTINCT image FROM turns WHERE image IS NOT NULL',
+    ).get();
+    return rows
+        .map((row) => _imagePath(row.read<String>('image')))
+        .nonNulls
+        .toSet();
+  }
+
   Future<Profile?> savedDefaults(String model) async {
     final r = await customSelect(
       'SELECT settings FROM profiles WHERE model=?',
@@ -129,7 +166,11 @@ class ChatStore extends GeneratedDatabase {
         retryTurn ??
         await customInsert(
           'INSERT INTO turns(chat,question,image) VALUES(?,?,?)',
-          variables: [Variable(id), Variable(text), Variable<String>(image)],
+          variables: [
+            Variable(id),
+            Variable(text),
+            Variable<String>(_storedImage(image)),
+          ],
         );
     final attempt = await customInsert(
       "INSERT INTO attempts(turn,status,settings) VALUES(?,'generating',?)",

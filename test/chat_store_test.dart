@@ -45,6 +45,33 @@ void main() {
       expect(await db.turns(chat), isEmpty);
     },
   );
+  test('resolves photos against the current app container', () async {
+    final db = ChatStore(NativeDatabase.memory(), mediaDirectory: '/new/media');
+    addTearDown(db.close);
+    final (chat, _) = await db.begin(
+      null,
+      'e2bQ2',
+      const Profile(),
+      'Photo',
+      '/previous/media/first.png',
+    );
+    await db.begin(chat, 'e2bQ2', const Profile(), 'Photo again', null);
+    await db.customStatement(
+      "UPDATE turns SET image='/legacy/media/second.png' WHERE image IS NULL",
+    );
+    final stored = await db
+        .customSelect('SELECT image FROM turns ORDER BY id')
+        .get();
+    expect(stored.first.read<String>('image'), 'first.png');
+    expect((await db.turns(chat)).map((row) => row.read<String>('image')), [
+      '/new/media/first.png',
+      '/new/media/second.png',
+    ]);
+    expect(await db.referencedImages(), {
+      '/new/media/first.png',
+      '/new/media/second.png',
+    });
+  });
   test('quants share projectors only within a model size', () {
     final gg = catalog.where((m) => !m.isLiteRt).toList();
     expect(gg.length, 4);

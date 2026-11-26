@@ -49,7 +49,10 @@ class ScriptedRuntime implements ChatRuntime {
 class Harness {
   Harness(this.tester);
   final WidgetTester tester;
-  final db = ChatStore(NativeDatabase.memory());
+  late final db = ChatStore(
+    NativeDatabase.memory(),
+    mediaDirectory: '${root.path}/media',
+  );
   final engine = ScriptedRuntime();
   final root = Directory.systemTemp.createTempSync('pocket-test');
   late final files = ArtifactStore(Directory('${root.path}/models'));
