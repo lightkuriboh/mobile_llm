@@ -1,0 +1,80 @@
+// Release-mode device probe. See README for the fixture directory layout.
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:mobile_llm_app/data/artifacts.dart';
+import 'package:mobile_llm_app/data/catalog.dart';
+import 'package:mobile_llm_app/data/chat_store.dart';
+import 'package:mobile_llm_app/inference/runtime.dart';
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(
+    const MaterialApp(
+      home: Scaffold(
+        body: Center(child: Text('Running offline model qualification')),
+      ),
+    ),
+  );
+  final root = Directory(
+    '${(await getExternalStorageDirectory())!.path}/qualification',
+  );
+  final report = File('${root.path}/results.jsonl');
+  Future<void> record(Map<String, Object?> result) async {
+    await report.writeAsString(
+      '${jsonEncode(result)}\n',
+      mode: FileMode.append,
+      flush: true,
+    );
+  }
+
+  final store = ArtifactStore(root);
+  final runtime = LocalRuntime(store);
+  try {
+    final model = catalog.firstWhere(
+      (m) => store.has(m.weights) && store.vision(m),
+    );
+    for (final a in [model.weights, ?model.projector]) {
+      final sha = (await sha256.bind(store.file(a).openRead()).first)
+          .toString();
+      if (sha != a.sha) throw StateError('Incorrect digest for ${a.name}');
+    }
+    await record({'model': model.id, 'verified': true});
+    const profile = Profile(output: 48, temperature: 0);
+    for (final index in [1, 2]) {
+      final path = '${root.path}/$index.png';
+      const question = 'Which shape is on the left, and what color is it?';
+      final watch = Stopwatch()..start();
+      final answer = await runtime
+          .answer(model, profile, [], question, path)
+          .join();
+      await record({
+        'fixture': index,
+        'question': question,
+        'answer': answer,
+        'elapsedMs': watch.elapsedMilliseconds,
+        'backend': runtime.backend,
+      });
+      await runtime.release();
+      final follow = await runtime
+          .answer(
+            model,
+            profile,
+            [(question: question, image: path, answer: answer)],
+            'What was on the right?',
+            null,
+          )
+          .join();
+      await record({'fixture': index, 'restored': follow});
+      await runtime.release();
+    }
+    await record({'finished': true});
+  } catch (e, stack) {
+    await record({'error': e.toString(), 'stack': stack.toString()});
+  } finally {
+    await runtime.release();
+  }
+}

@@ -46,3 +46,8 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Local model and device test artifacts
+*.gguf
+*.litertlm
+*.apk

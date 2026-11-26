@@ -1,0 +1,45 @@
+# Pocket Chat
+
+Pocket Chat is an Android-first Flutter app for local Gemma 4 text and image conversations. Chat history, photos, model files and settings live on the device. Model acquisition is explicit. GGUF imports work offline.
+
+## Run on Android
+
+Use Flutter 3.47.4 or a compatible Dart 3.13 SDK, the Android SDK and an arm64 Android device or emulator running API 30 or later.
+
+```sh
+flutter pub get
+flutter run --release -d <android-device-id>
+```
+
+Open **Models** and select **Import weights** or **Download weights** on the desired variant. For a HauhauCS GGUF, also import or download the matching E2B or E4B **Image projector**. Both quantizations of a size share the verified projector. The LiteRT instruction-tuned entries include their encoder in a single bundle. Select **New chat**, attach a photo and enter a question. After installation, conversations work in airplane mode. The first launch of a newly selected model can take time.
+
+The Models screen edits per-model **Defaults**. The settings button in an open chat adjusts that chat’s prompt and sampling parameters. **History** reopens, renames and deletes conversations. Removing weights preserves transcripts. Interrupted attempts remain visible and can be retried.
+
+## Build and test
+
+```sh
+flutter analyze
+flutter test
+flutter build apk --release --target-platform android-arm64
+```
+
+The APK is written to `build/app/outputs/flutter-apk/app-release.apk`. This development project uses the Flutter template’s local debug signing key for release-mode testing. Model files are acquired separately. The package lockfile pins the Dart packages. Native build hooks download their upstream binaries during the first build.
+
+## Offline image qualification
+
+The device probe uses the same inference adapter as the app. It checks the model SHA-256, asks about two images with swapped shapes, closes the model after each first answer, then replays the image and the completed turn before asking a follow-up. Use a dedicated emulator or test device. The probe build shares the app ID.
+
+```sh
+flutter build apk --release --target-platform android-arm64 -t tool/qualify_android.dart
+adb install -r build/app/outputs/flutter-apk/app-release.apk
+fixture_dir=/sdcard/Android/data/dev.localchat.mobile_llm_app/files/qualification
+adb shell mkdir -p "$fixture_dir"
+adb push /path/to/weights.gguf /path/to/matching-projector.gguf test/fixtures/1.png test/fixtures/2.png "$fixture_dir/"
+adb shell cmd connectivity airplane-mode enable
+adb shell am start -n dev.localchat.mobile_llm_app/.MainActivity
+adb shell cat "$fixture_dir/results.jsonl"
+```
+
+Keep the catalog filenames for probe inputs and test one pair at a time. Fixture 1 has the blue square on the left and the red circle on the right. Fixture 2 reverses them. Check the answer content and the restored follow-ups. A completed stream alone does not establish vision accuracy. The report appends one JSON record per result. Restore the test device’s original connectivity setting afterward and rebuild with the default entry point to use the interactive app.
+
+See the [design](docs/design.md) for artifact identities and the [implementation plan](docs/implementation-plan.md) for the acceptance matrix.
