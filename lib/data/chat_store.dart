@@ -21,6 +21,10 @@ class Profile {
   final bool flashAttention;
   final double dryMultiplier;
   final bool enableThinking;
+  final int threads;
+  final int batchSize;
+  final bool jsonMode;
+  final Map<String, double> extraLoras;
 
   const Profile({
     this.prompt =
@@ -42,7 +46,19 @@ class Profile {
     this.flashAttention = true,
     this.dryMultiplier = 0.0,
     this.enableThinking = false,
+    this.threads = 0,
+    this.batchSize = 0,
+    this.jsonMode = false,
+    this.extraLoras = const {},
   });
+
+  /// Combined map of all active LoRA adapters (primary + stacked extra LoRAs)
+  /// mapped to their independent scales.
+  Map<String, double> get activeLoras => {
+    ?loraId: loraScale,
+    for (final entry in extraLoras.entries)
+      if (entry.key != loraId && entry.key.isNotEmpty) entry.key: entry.value,
+  };
 
   String get effectiveSpeculativeMode =>
       speculativeMode != 'off'
@@ -73,6 +89,10 @@ class Profile {
     bool? flashAttention,
     double? dryMultiplier,
     bool? enableThinking,
+    int? threads,
+    int? batchSize,
+    bool? jsonMode,
+    Map<String, double>? extraLoras,
   }) => Profile(
     prompt: prompt ?? this.prompt,
     backend: backend ?? this.backend,
@@ -92,6 +112,10 @@ class Profile {
     flashAttention: flashAttention ?? this.flashAttention,
     dryMultiplier: dryMultiplier ?? this.dryMultiplier,
     enableThinking: enableThinking ?? this.enableThinking,
+    threads: threads ?? this.threads,
+    batchSize: batchSize ?? this.batchSize,
+    jsonMode: jsonMode ?? this.jsonMode,
+    extraLoras: extraLoras ?? this.extraLoras,
   );
 
   String encode() => jsonEncode({
@@ -114,6 +138,10 @@ class Profile {
     if (!flashAttention) 'flashAttention': flashAttention,
     if (dryMultiplier != 0.0) 'dryMultiplier': dryMultiplier,
     if (enableThinking) 'enableThinking': true,
+    if (threads > 0) 'threads': threads,
+    if (batchSize > 0) 'batchSize': batchSize,
+    if (jsonMode) 'jsonMode': true,
+    if (extraLoras.isNotEmpty) 'extraLoras': extraLoras,
   });
 
   factory Profile.decode(String raw) {
@@ -121,6 +149,12 @@ class Profile {
     final legacySpec = m['speculativeDecoding'] == true;
     final mode =
         (m['speculativeMode'] as String?) ?? (legacySpec ? 'on' : 'off');
+    final rawExtras = m['extraLoras'];
+    final extras = <String, double>{
+      if (rawExtras is Map)
+        for (final e in rawExtras.entries)
+          if (e.value is num) e.key.toString(): (e.value as num).toDouble(),
+    };
     return Profile(
       prompt: m['prompt'] as String,
       temperature: (m['temperature'] as num).toDouble(),
@@ -140,6 +174,10 @@ class Profile {
       flashAttention: m['flashAttention'] != false,
       dryMultiplier: (m['dryMultiplier'] as num?)?.toDouble() ?? 0.0,
       enableThinking: m['enableThinking'] == true,
+      threads: (m['threads'] as num?)?.toInt() ?? 0,
+      batchSize: (m['batchSize'] as num?)?.toInt() ?? 0,
+      jsonMode: m['jsonMode'] == true,
+      extraLoras: extras,
     );
   }
 }

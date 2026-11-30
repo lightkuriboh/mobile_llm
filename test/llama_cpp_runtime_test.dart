@@ -17,8 +17,14 @@ class FakeLlamaDriver implements LlamaSessionDriver {
   final projectors = <String?>[];
   final loras = <(String, double)>[];
   final createCalls =
-      <(List<llama.LlamaChatMessage>, llama.GenerationParams, bool)>[];
+      <(
+        List<llama.LlamaChatMessage>,
+        llama.GenerationParams,
+        bool,
+        Map<String, dynamic>?,
+      )>[];
   String? thinkingToEmit;
+  int countTokenCalls = 0;
   int clearLoraCalls = 0;
   int cancels = 0;
   int disposes = 0;
@@ -75,15 +81,19 @@ class FakeLlamaDriver implements LlamaSessionDriver {
   Future<void> clearLoras() async => clearLoraCalls++;
 
   @override
-  Future<int> countTokens(String text) async => text.length;
+  Future<int> countTokens(String text) async {
+    countTokenCalls++;
+    return text.length;
+  }
 
   @override
   Stream<llama.LlamaCompletionChunk> create(
     List<llama.LlamaChatMessage> messages, {
     required llama.GenerationParams params,
     bool enableThinking = false,
+    Map<String, dynamic>? responseFormat,
   }) {
-    createCalls.add((messages, params, enableThinking));
+    createCalls.add((messages, params, enableThinking, responseFormat));
     if (failNextCreate) {
       failNextCreate = false;
       return Stream.error(StateError('native failure'));
@@ -244,6 +254,47 @@ void main() {
         llama.SpeculativeDecodingStrategy.draftSimple,
       );
 
+      // Turn 3: Multi-LoRA stacking + Structured JSON mode + cached history tokens!
+      final countBefore = driver.countTokenCalls;
+      final out3 = await runtime
+          .answer(
+            qwen3,
+            Profile(
+              loraId: loraA,
+              loraScale: 1.0,
+              extraLoras: {loraB: 0.6},
+              kvCacheType: 'q8_0',
+              jsonMode: true,
+            ),
+            [(question: 'Hi', image: null, audio: null, answer: 'Hello')],
+            'JSON please',
+            null,
+          )
+          .join();
+      expect(out3, 'Hello');
+      expect(drivers, hasLength(1)); // zero base weight reload!
+      expect(driver.loras.length, 4); // Turn1(A), Turn2(B), Turn3(A + B)
+      expect(driver.loras.last.$2, 0.6);
+      expect(driver.createCalls.last.$4, const {'type': 'json_object'});
+      expect(runtime.lastMetrics?.loraId, '$loraA+1');
+      // Only the new prompt was tokenized; repeated history turn hit the cache!
+      expect(driver.countTokenCalls - countBefore, 1);
+
+      // Turn 4: Custom thread count & batch size reloads params cleanly.
+      await runtime
+          .answer(
+            qwen3,
+            const Profile(kvCacheType: 'q8_0', threads: 4, batchSize: 512),
+            const [],
+            'Tuned',
+            null,
+          )
+          .join();
+      expect(drivers, hasLength(2));
+      expect(drivers.last.loadedParams.single.numberOfThreads, 4);
+      expect(drivers.last.loadedParams.single.batchSize, 512);
+      expect(drivers.last.loadedParams.single.kvUnified, true);
+
       // Turn 3: External MTP drafter with mode='mtp'
       await runtime
           .answer(
@@ -260,7 +311,7 @@ void main() {
           )
           .join();
       expect(
-        driver.createCalls.last.$2.speculativeDecodingConfig?.strategy,
+        drivers.last.createCalls.last.$2.speculativeDecodingConfig?.strategy,
         llama.SpeculativeDecodingStrategy.mtp,
       );
 

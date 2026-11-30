@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:llamadart/llamadart.dart' as llama;
 
 import '../application/app_problem.dart';
@@ -26,6 +28,7 @@ abstract interface class LlamaSessionDriver {
     List<llama.LlamaChatMessage> messages, {
     required llama.GenerationParams params,
     bool enableThinking = false,
+    Map<String, dynamic>? responseFormat,
   });
   Future<String> getBackendName();
   Future<llama.BackendPerfContextData?> getPerformanceContext();
@@ -74,10 +77,12 @@ class _NativeLlamaDriver implements LlamaSessionDriver {
     List<llama.LlamaChatMessage> messages, {
     required llama.GenerationParams params,
     bool enableThinking = false,
+    Map<String, dynamic>? responseFormat,
   }) => _engine.create(
     messages,
     params: params,
     enableThinking: enableThinking,
+    responseFormat: responseFormat,
   );
 
   @override
@@ -125,15 +130,34 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
     String kvCache,
     bool flashAttention,
     bool loadMtp,
+    int threads,
+    int batchSize,
   })?
   _loadKey;
   String? _loadedProjector;
-  (String path, double scale)? _activeLora;
+  List<(String path, double scale)> _activeLoras = const [];
+  final Map<String, int> _tokenCountCache = <String, int>{};
   String? _activeBackendName;
   bool _stopped = false;
 
   @override
   RuntimeMetrics? lastMetrics;
+
+  Future<int> _countTokensCached(
+    LlamaSessionDriver driver,
+    String modelId,
+    String text,
+  ) async {
+    final cacheKey = '$modelId|${text.length}|$text';
+    final cached = _tokenCountCache[cacheKey];
+    if (cached != null) return cached;
+    final count = await driver.countTokens(text);
+    if (_tokenCountCache.length >= 256) {
+      _tokenCountCache.remove(_tokenCountCache.keys.first);
+    }
+    _tokenCountCache[cacheKey] = count;
+    return count;
+  }
 
   llama.KvCacheType _kvType(String raw) => switch (raw) {
     'q8_0' => llama.KvCacheType.q8_0,
@@ -144,6 +168,11 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
   llama.LlamaCppModelParams _modelParams(Profile profile, bool loadMtp) {
     final wantGpu = profile.backend == 'gpu';
     final kv = _kvType(profile.kvCacheType);
+    final batch = profile.batchSize > 0 ? profile.batchSize : 0;
+    final maxCores = Platform.numberOfProcessors;
+    final clampedThreads = profile.threads > 0
+        ? (profile.threads > maxCores ? maxCores : profile.threads)
+        : 0;
     return llama.LlamaCppModelParams(
       contextSize: profile.window,
       device: wantGpu ? llama.ComputeDevice.gpu : llama.ComputeDevice.cpu,
@@ -156,6 +185,11 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
           : llama.FlashAttention.disabled,
       cacheTypeK: kv,
       cacheTypeV: kv,
+      kvUnified: true,
+      numberOfThreads: clampedThreads,
+      numberOfThreadsBatch: clampedThreads,
+      batchSize: batch,
+      microBatchSize: batch > 0 ? (batch < 256 ? batch : 256) : 0,
       loadMtp: loadMtp,
     );
   }
@@ -173,6 +207,8 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
       kvCache: profile.kvCacheType,
       flashAttention: profile.flashAttention,
       loadMtp: loadMtp,
+      threads: profile.threads,
+      batchSize: profile.batchSize,
     );
     if (_driver == null || _loadKey != key) {
       await release();
@@ -210,7 +246,7 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
         _driver = driver;
         _loadKey = key;
         _loadedProjector = null;
-        _activeLora = null;
+        _activeLoras = const [];
         _activeBackendName = _normalizeBackend(await driver.getBackendName());
       } catch (_) {
         await driver.dispose();
@@ -233,18 +269,27 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
     return _driver;
   }
 
-  Future<void> _syncLora(
-    LlamaSessionDriver driver,
-    String? loraPath,
-    double scale,
-  ) async {
-    final target = loraPath == null ? null : (loraPath, scale);
-    if (_activeLora == target) return;
-    await driver.clearLoras();
-    if (loraPath != null) {
-      await driver.setLora(loraPath, scale: scale);
+  bool _sameLoras(
+    List<(String path, double scale)> a,
+    List<(String path, double scale)> b,
+  ) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
     }
-    _activeLora = target;
+    return true;
+  }
+
+  Future<void> _syncLoras(
+    LlamaSessionDriver driver,
+    List<(String path, double scale)> target,
+  ) async {
+    if (_sameLoras(_activeLoras, target)) return;
+    await driver.clearLoras();
+    for (final (path, scale) in target) {
+      await driver.setLora(path, scale: scale);
+    }
+    _activeLoras = List.unmodifiable(target);
   }
 
   llama.SpeculativeDecodingConfig? _speculativeConfig(
@@ -334,13 +379,20 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
     if (audio != null && !files.audio(model)) {
       throw const AppProblem(Problem.audioUnavailable);
     }
-    final loraId = profile.loraId;
-    final loraPath = loraId == null
-        ? null
-        : files.adapterFile(model, loraId)?.path;
-    if (loraId != null && loraPath == null) {
-      throw const AppProblem(Problem.loraUnavailable);
+    final activeLoraMap = profile.activeLoras;
+    final resolvedLoras = <(String path, double scale)>[];
+    for (final entry in activeLoraMap.entries) {
+      final path = files.adapterFile(model, entry.key)?.path;
+      if (path == null) {
+        throw const AppProblem(Problem.loraUnavailable);
+      }
+      resolvedLoras.add((path, entry.value));
     }
+    final loraSummaryId = activeLoraMap.isEmpty
+        ? null
+        : (activeLoraMap.length == 1
+              ? activeLoraMap.keys.first
+              : '${activeLoraMap.keys.first}+${activeLoraMap.length - 1}');
     final draftId = profile.draftModelId;
     final drafterPath = draftId == null
         ? null
@@ -370,7 +422,7 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
           profile.window -
           profile.output -
           128 -
-          await driver.countTokens('${profile.prompt} $text') -
+          await _countTokensCached(driver, model.id, '${profile.prompt} $text') -
           (image == null ? 0 : 256) -
           (audio == null ? 0 : 256);
       if (remaining < 0) {
@@ -379,7 +431,11 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
       final retained = <Exchange>[];
       for (final turn in history.reversed) {
         remaining -=
-            await driver.countTokens('${turn.question} ${turn.answer}') +
+            await _countTokensCached(
+              driver,
+              model.id,
+              '${turn.question} ${turn.answer}',
+            ) +
             16 +
             (turn.image == null ? 0 : 256) +
             (turn.audio == null ? 0 : 256);
@@ -408,8 +464,8 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
         if (driver == null || _stopped) return;
       }
 
-      // Hot-swap LoRA without reloading base model weights.
-      await _syncLora(driver, loraPath, profile.loraScale);
+      // Hot-swap single or stacked multi-LoRAs without reloading base weights.
+      await _syncLoras(driver, resolvedLoras);
       if (_stopped) return;
 
       final messages = <llama.LlamaChatMessage>[
@@ -447,6 +503,9 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
         messages,
         params: params,
         enableThinking: profile.enableThinking,
+        responseFormat: profile.jsonMode
+            ? const {'type': 'json_object'}
+            : null,
       )) {
         if (_stopped) break;
         if (chunk.usage != null) usage = chunk.usage;
@@ -509,7 +568,7 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
           speculativeMode: specMode,
           draftTokens: perf?.speculativeDraftTokens,
           acceptedDraftTokens: perf?.speculativeAcceptedDraftTokens,
-          loraId: loraId,
+          loraId: loraSummaryId,
         );
       }
     } catch (_) {
@@ -542,7 +601,8 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
     _driver = null;
     _loadKey = null;
     _loadedProjector = null;
-    _activeLora = null;
+    _activeLoras = const [];
+    _tokenCountCache.clear();
     _activeBackendName = null;
     await driver?.dispose();
   }
