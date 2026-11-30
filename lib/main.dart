@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:drift/drift.dart' show QueryRow;
@@ -8,15 +10,17 @@ import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'data/artifacts.dart';
-import 'application/conversation.dart';
 import 'application/app_problem.dart';
+import 'application/conversation.dart';
+import 'data/artifacts.dart';
 import 'data/catalog.dart';
 import 'data/chat_store.dart';
-import 'inference/runtime.dart';
 import 'inference/engine_runtime.dart';
-import 'ui/inference_stats.dart';
+import 'inference/runtime.dart';
 import 'l10n/app_localizations.dart';
+import 'speech/speech_service.dart';
+import 'ui/benchmark_lab.dart';
+import 'ui/inference_stats.dart';
 import 'ui/language.dart';
 import 'ui/localized_problem.dart';
 import 'ui/models.dart';
@@ -33,6 +37,7 @@ void main() async {
     mediaDirectory: '${root.path}/media',
   );
   final files = ArtifactStore(Directory('${root.path}/models'));
+  final speech = SpeechService(mediaDirectory: Directory('${root.path}/media'));
   final preferences = SharedPreferencesAsync();
   const languageKey = 'appLanguage';
   final savedLanguage = await preferences.getString(languageKey);
@@ -42,6 +47,7 @@ void main() async {
       files: files,
       root: root,
       runtime: createNativeRuntime(files),
+      speech: speech,
       initialLanguage:
           AppLanguage.values.asNameMap()[savedLanguage] ?? AppLanguage.device,
       saveLanguage: (value) => preferences.setString(languageKey, value.name),
@@ -56,6 +62,13 @@ Future<XFile?> pickGalleryPhoto() => ImagePicker().pickImage(
   requestFullMetadata: false,
 );
 
+Future<XFile?> pickCameraPhoto() => ImagePicker().pickImage(
+  source: ImageSource.camera,
+  maxWidth: 1024,
+  maxHeight: 1024,
+  requestFullMetadata: false,
+);
+
 class PocketChat extends StatefulWidget {
   const PocketChat({
     super.key,
@@ -63,15 +76,19 @@ class PocketChat extends StatefulWidget {
     required this.files,
     required this.root,
     required this.runtime,
+    this.speech,
     this.initialLanguage = AppLanguage.device,
     required this.saveLanguage,
     this.pickPhoto = pickGalleryPhoto,
+    this.takePhoto = pickCameraPhoto,
   });
   final ChatStore db;
   final ArtifactStore files;
   final Directory root;
   final ChatRuntime runtime;
+  final SpeechService? speech;
   final Future<XFile?> Function() pickPhoto;
+  final Future<XFile?> Function() takePhoto;
   final AppLanguage initialLanguage;
   final Future<void> Function(AppLanguage) saveLanguage;
 
@@ -115,15 +132,23 @@ class _Home extends StatefulWidget {
 class _HomeState extends State<_Home> {
   PocketChat get app => widget.app;
   ChatStore get db => app.db;
+  late final SpeechService speech =
+      app.speech ??
+      SpeechService(mediaDirectory: Directory('${app.root.path}/media'));
+  late final bool _ownsSpeech = app.speech == null;
+
   final draft = TextEditingController(), scroll = ScrollController();
   var tab = 2, working = false;
   ChatModel model = catalog.first;
   Profile? profile;
   AppLocalizations get strings => AppLocalizations.of(context);
   Profile get factoryProfile => Profile(prompt: strings.defaultPrompt);
+  String get localeTag => strings.localeName == 'vi' ? 'vi-VN' : 'en-US';
   int? chat;
   File? attachment;
+  File? audioAttachment;
   List<QueryRow> chats = [], turns = [];
+  List<LoraAdapter> _modelAdapters = const [];
   late final generation = ConversationController(db, app.runtime);
   bool get busy => generation.busy;
   bool get stopping => generation.stopping;
@@ -133,17 +158,40 @@ class _HomeState extends State<_Home> {
       : live.isEmpty
       ? strings.openingModel
       : strings.generating;
+
+  bool _wasBusy = false, _wasStopping = false;
+
   void onGeneration() {
-    refresh();
-    bottom();
+    // Only trigger full Scaffold rebuild when busy/stopping state transitions;
+    // live token deltas render inside an isolated ListenableBuilder.
+    if (_wasBusy != busy || _wasStopping != stopping) {
+      _wasBusy = busy;
+      _wasStopping = stopping;
+      refresh();
+    }
+    bottomIfNearEnd();
   }
+
+  ChatModel _resolveModel(String id) =>
+      app.files.findModel(id) ??
+      ChatModel(
+        id,
+        id,
+        Artifact('$id.missing', '', 0),
+        family: ModelFamily.general,
+        format: ModelFormat.gguf,
+      );
 
   @override
   void initState() {
     super.initState();
     generation.addListener(onGeneration);
     guard(() async {
-      // A crash can leave a staged image or a partially copied model import.
+      // Load persisted custom & proprietary sideload models before opening chats.
+      final custom = await db.customModels();
+      app.files.setCustomModels(custom);
+
+      // A crash can leave a staged media file or a partially copied model import.
       final media = Directory('${app.root.path}/media');
       if (await media.exists()) {
         final refs = await db.referencedImages();
@@ -159,8 +207,8 @@ class _HomeState extends State<_Home> {
       chats = await db.chats();
       if (chats.isNotEmpty) {
         await open(chats.first.read<int>('id'));
-      } else if (catalog.any((m) => app.files.ready(m))) {
-        await newChat(catalog.firstWhere((m) => app.files.ready(m)));
+      } else if (app.files.allModels.any((m) => app.files.ready(m))) {
+        await newChat(app.files.allModels.firstWhere((m) => app.files.ready(m)));
       }
     });
   }
@@ -169,6 +217,7 @@ class _HomeState extends State<_Home> {
   void dispose() {
     generation.removeListener(onGeneration);
     generation.dispose();
+    if (_ownsSpeech) speech.dispose();
     draft.dispose();
     scroll.dispose();
     super.dispose();
@@ -200,17 +249,28 @@ class _HomeState extends State<_Home> {
     }
   }
 
+  Future<void> _refreshModelAdapters() async {
+    _modelAdapters = model.supportsLora
+        ? await app.files.adapters(model)
+        : const [];
+  }
+
   Future<void> clearDraft() async {
     draft.clear();
     final f = attachment;
     attachment = null;
     if (f != null && await f.exists()) await f.delete();
+    final a = audioAttachment;
+    audioAttachment = null;
+    if (a != null && await a.exists()) await a.delete();
   }
 
   Future<void> newChat(ChatModel selected) async {
+    await speech.bargeIn();
     await clearDraft();
     model = selected;
     profile = await db.savedDefaults(model.id);
+    await _refreshModelAdapters();
     chat = null;
     turns = [];
     tab = 0;
@@ -218,11 +278,13 @@ class _HomeState extends State<_Home> {
   }
 
   Future<void> open(int id) async {
+    await speech.bargeIn();
     final row = await db.chatById(id);
     await clearDraft();
     chat = id;
-    model = catalog.firstWhere((m) => m.id == row.read<String>('model'));
+    model = _resolveModel(row.read<String>('model'));
     profile = Profile.decode(row.read<String>('settings'));
+    await _refreshModelAdapters();
     turns = await db.turns(chat!);
     tab = 0;
     refresh();
@@ -232,6 +294,15 @@ class _HomeState extends State<_Home> {
   void bottom() => WidgetsBinding.instance.addPostFrameCallback((_) {
     if (scroll.hasClients) scroll.jumpTo(scroll.position.maxScrollExtent);
   });
+
+  void bottomIfNearEnd() => WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (!scroll.hasClients) return;
+    final pos = scroll.position;
+    if (pos.maxScrollExtent - pos.pixels < 160) {
+      scroll.jumpTo(pos.maxScrollExtent);
+    }
+  });
+
   Future<bool> confirm(String title) async =>
       await showDialog<bool>(
         context: context,
@@ -250,8 +321,9 @@ class _HomeState extends State<_Home> {
         ),
       ) ??
       false;
-  Future<void> photo() async {
-    final x = await app.pickPhoto();
+
+  Future<void> photo({bool camera = false}) async {
+    final x = camera ? await app.takePhoto() : await app.pickPhoto();
     if (x == null) return;
     if (await x.length() > 24 * 1024 * 1024) {
       throw const AppProblem(Problem.imageTooLarge);
@@ -265,7 +337,15 @@ class _HomeState extends State<_Home> {
         if (descriptor.width * descriptor.height > 16000000) {
           throw const AppProblem(Problem.imageTooLarge);
         }
-        final codec = await descriptor.instantiateCodec();
+        // Explicitly cap long edge to 1024 px off the UI path for fast vision prefill.
+        final longEdge = math.max(descriptor.width, descriptor.height);
+        final scale = longEdge > 1024 ? 1024 / longEdge : 1.0;
+        final targetW = (descriptor.width * scale).round();
+        final targetH = (descriptor.height * scale).round();
+        final codec = await descriptor.instantiateCodec(
+          targetWidth: targetW,
+          targetHeight: targetH,
+        );
         try {
           final frame = await codec.getNextFrame();
           try {
@@ -281,7 +361,7 @@ class _HomeState extends State<_Home> {
             await file.writeAsBytes(bytes.buffer.asUint8List(), flush: true);
             final old = attachment;
             attachment = file;
-            if (old != null) await old.delete();
+            if (old != null && await old.exists()) await old.delete();
           } finally {
             frame.image.dispose();
           }
@@ -300,15 +380,71 @@ class _HomeState extends State<_Home> {
     }
   }
 
+  Future<void> attachAudioFile() async {
+    final uri = await ArtifactStore.channel.invokeMethod<String>('pick');
+    if (uri == null) return;
+    final dir = await Directory('${app.root.path}/media')
+        .create(recursive: true);
+    final dest = File(
+      '${dir.path}/audio_${DateTime.now().microsecondsSinceEpoch}.wav',
+    );
+    await ArtifactStore.channel.invokeMethod<String>('copyAdapter', {
+      'uri': uri,
+      'destination': dest.path,
+      'bytes': 24 * 1024 * 1024,
+    });
+    final old = audioAttachment;
+    audioAttachment = dest;
+    if (old != null && await old.exists()) await old.delete();
+  }
+
+  Future<void> toggleDirectAudioRecord() async {
+    if (speech.recording) {
+      final path = await speech.stopRecording();
+      if (path != null) {
+        final old = audioAttachment;
+        audioAttachment = File(path);
+        if (old != null && await old.exists()) await old.delete();
+        refresh();
+      }
+    } else {
+      await speech.startRecording();
+      refresh();
+    }
+  }
+
+  Future<void> toggleDictation() async {
+    if (speech.dictating) {
+      await speech.stopDictation(language: strings.localeName);
+    } else {
+      final base = draft.text.trim();
+      await speech.startDictation(
+        localeTag: localeTag,
+        onResult: (text, isFinal) {
+          if (text.trim().isEmpty) return;
+          draft.text = base.isEmpty ? text.trim() : '$base ${text.trim()}';
+          draft.selection = TextSelection.collapsed(offset: draft.text.length);
+        },
+      );
+    }
+    refresh();
+  }
+
   Future<void> send([QueryRow? retry]) async {
     if (busy || working) return;
+    await speech.bargeIn();
     final image = retry == null
         ? attachment?.path
         : retry.readNullable<String>('image');
+    final audio = retry == null
+        ? audioAttachment?.path
+        : retry.readNullable<String>('audio');
     final question =
         retry?.read<String>('question') ??
         (draft.text.trim().isEmpty && image != null
             ? strings.describeImage
+            : draft.text.trim().isEmpty && audio != null
+            ? strings.describeAudio
             : draft.text.trim());
     if (question.isEmpty) return;
     final snapshot = profile ?? factoryProfile;
@@ -320,12 +456,16 @@ class _HomeState extends State<_Home> {
         profile: snapshot,
         question: question,
         image: image,
+        audio: audio,
         retryTurn: retry?.read<int>('id'),
+        onDelta: (delta) =>
+            speech.onStreamingDelta(delta, localeTag: localeTag),
         onSaved: (id) async {
           chat = id;
           profile = snapshot;
           if (retry == null) {
             attachment = null;
+            audioAttachment = null;
             draft.clear();
           }
           turns = await db.turns(id);
@@ -333,6 +473,9 @@ class _HomeState extends State<_Home> {
           bottom();
         },
       );
+      if (!stopping) {
+        speech.onStreamingComplete(localeTag: localeTag);
+      }
       if (chat != null) turns = await db.turns(chat!);
       chats = await db.chats();
     } catch (e) {
@@ -346,16 +489,26 @@ class _HomeState extends State<_Home> {
 
   Future<void> stop() async {
     try {
+      await speech.stopSpeaking();
       await generation.stop();
     } catch (e) {
       notice(e);
     }
   }
 
+  Future<void> _updateActiveProfile(Profile updated) async {
+    if (chat != null) await db.saveSettings(chat!, updated);
+    profile = updated;
+    refresh();
+  }
+
   Future<void> settings() async {
     final defaults = await db.savedDefaults(model.id) ?? factoryProfile;
     final adapters = model.supportsLora
         ? await app.files.adapters(model)
+        : null;
+    final drafters = model.supportsExternalDrafter
+        ? await app.files.drafters(model)
         : null;
     if (!mounted) return;
     final value = await editProfile(
@@ -365,24 +518,49 @@ class _HomeState extends State<_Home> {
       defaults: defaults,
       execuTorch: model.engine == InferenceEngine.execuTorch,
       supportsMtp: model.supportsMtp,
+      supportsLlamaSpeculative: model.supportsExternalDrafter,
+      supportsNpu: model.supportsNpu,
+      supportsLlamaTuning: model.format == ModelFormat.gguf,
       adapters: adapters,
+      drafters: drafters,
     );
     if (value != null) {
-      if (chat != null) await db.saveSettings(chat!, value);
-      profile = value;
+      _modelAdapters = adapters ?? const [];
+      await _updateActiveProfile(value);
     }
+  }
+
+  Future<void> _cycleSpeculativeQuick() async {
+    final current = profile ?? factoryProfile;
+    final nextMode = switch (model.format) {
+      ModelFormat.liteRtLm =>
+        current.isSpeculativeActive ? 'off' : 'on',
+      ModelFormat.gguf => switch (current.effectiveSpeculativeMode) {
+        'off' => 'ngram',
+        'ngram' => 'mtp',
+        _ => 'off',
+      },
+      _ => 'off',
+    };
+    await _updateActiveProfile(
+      current.copyWith(
+        speculativeDecoding: nextMode != 'off',
+        speculativeMode: nextMode,
+      ),
+    );
   }
 
   Future<void> manage(QueryRow row, String action) async {
     final id = row.read<int>('id');
     if (action == 'delete') {
       if (!await confirm(strings.removeChat)) return;
-      final images = (await db.turns(id))
-          .map((r) => r.readNullable<String>('image'))
-          .nonNulls
-          .toSet();
+      final turnRows = await db.turns(id);
+      final mediaPaths = <String>{
+        ...turnRows.map((r) => r.readNullable<String>('image')).nonNulls,
+        ...turnRows.map((r) => r.readNullable<String>('audio')).nonNulls,
+      };
       await db.deleteChat(id);
-      for (final path in images) {
+      for (final path in mediaPaths) {
         final f = File(path);
         if (await f.exists()) await f.delete();
       }
@@ -413,11 +591,126 @@ class _HomeState extends State<_Home> {
     chats = await db.chats();
   }
 
+  String _modalitySubtitle() {
+    if (!app.files.ready(model)) return strings.modelRequired;
+    final hasVis = app.files.vision(model);
+    final hasAud = app.files.audio(model);
+    if (hasVis && hasAud) return strings.textImagesAudio;
+    if (hasVis) return strings.textAndImages;
+    if (model.projector == null) return strings.textOnlyModel;
+    return strings.textOnly;
+  }
+
+  Widget _quickControlBar(bool locked) {
+    final activeProfile = profile ?? factoryProfile;
+    final specMode = activeProfile.effectiveSpeculativeMode;
+    final activeLoraLabel = activeProfile.loraId == null
+        ? strings.noLora
+        : _modelAdapters
+                  .where((a) => a.id == activeProfile.loraId)
+                  .firstOrNull
+                  ?.label ??
+              activeProfile.loraId!.substring(
+                0,
+                activeProfile.loraId!.length.clamp(0, 8),
+              );
+
+    return ListenableBuilder(
+      listenable: speech,
+      builder: (context, _) => SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+        child: Row(
+          children: [
+            if (model.supportsSpeculative)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: ActionChip(
+                  avatar: Icon(
+                    Icons.bolt,
+                    size: 16,
+                    color: specMode == 'off'
+                        ? null
+                        : Theme.of(context).colorScheme.primary,
+                  ),
+                  label: Text('Spec: $specMode'),
+                  onPressed: locked
+                      ? null
+                      : () => guard(_cycleSpeculativeQuick),
+                ),
+              ),
+            if (model.supportsLora && _modelAdapters.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: PopupMenuButton<String>(
+                  enabled: !locked,
+                  onSelected: (selected) => guard(
+                    () => _updateActiveProfile(
+                      selected.isEmpty
+                          ? activeProfile.copyWith(clearLora: true)
+                          : activeProfile.copyWith(loraId: selected),
+                    ),
+                  ),
+                  itemBuilder: (_) => [
+                    PopupMenuItem(value: '', child: Text(strings.noLora)),
+                    for (final a in _modelAdapters)
+                      PopupMenuItem(value: a.id, child: Text(a.label)),
+                  ],
+                  child: Chip(
+                    avatar: const Icon(Icons.extension_outlined, size: 16),
+                    label: Text('LoRA: $activeLoraLabel'),
+                  ),
+                ),
+              ),
+            FilterChip(
+              avatar: Icon(
+                speech.autoSpeak
+                    ? Icons.volume_up_outlined
+                    : Icons.volume_off_outlined,
+                size: 16,
+              ),
+              label: Text(strings.voiceMode),
+              selected: speech.autoSpeak,
+              onSelected: (v) => speech.setAutoSpeak(v),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget? _telemetryPill() {
+    final run = generation.lastRun;
+    if (run == null || run.status != 'complete') return null;
+    final m = run.metrics;
+    final parts = <String>[
+      if (m.backend != null) m.backend!.toUpperCase(),
+      if (m.tokensPerSecond != null)
+        '${m.tokensPerSecond!.toStringAsFixed(1)} tok/s',
+      if (run.ttftMs != null) 'TTFT ${run.ttftMs!.toStringAsFixed(0)} ms',
+      if (m.cachedPromptTokens != null && m.cachedPromptTokens! > 0)
+        'KV ${m.cachedPromptTokens}',
+      if (m.acceptanceRate != null)
+        'Acc ${m.acceptanceRate!.toStringAsFixed(0)}%',
+      if (m.peakRssMb != null) '${m.peakRssMb!.toStringAsFixed(0)} MB',
+    ];
+    if (parts.isEmpty) return null;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Text(
+        parts.join(' · '),
+        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final locked = busy || working || app.files.isBusy;
     final installed = tab == 0
-        ? catalog.where(app.files.ready).toList()
+        ? app.files.allModels.where(app.files.ready).toList()
         : const <ChatModel>[];
     return Scaffold(
       appBar: AppBar(
@@ -426,13 +719,34 @@ class _HomeState extends State<_Home> {
         ),
         actions: [
           IconButton(
+            tooltip: strings.benchmarkLab,
+            onPressed: locked
+                ? null
+                : () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => BenchmarkLabView(
+                          files: app.files,
+                          runtime: app.runtime,
+                          vault: app.files.vault,
+                          initialModel: model,
+                        ),
+                      ),
+                    );
+                  },
+            icon: const Icon(Icons.speed),
+          ),
+          IconButton(
             tooltip: strings.inferenceStats,
             onPressed: locked
                 ? null
                 : () {
                     Navigator.of(context).push(
                       MaterialPageRoute<void>(
-                        builder: (_) => InferenceStatsView(store: db),
+                        builder: (_) => InferenceStatsView(
+                          store: db,
+                          models: app.files.allModels,
+                        ),
                       ),
                     );
                   },
@@ -478,11 +792,13 @@ class _HomeState extends State<_Home> {
           2 => ModelsView(
             files: app.files,
             db: db,
+            speech: speech,
             choose: (m) => guard(() => newChat(m)),
             remove: (m) => guard(() async {
               if (await confirm(strings.removeModelConfirm(m.label))) {
                 await app.runtime.release();
                 await app.files.remove(m);
+                if (m.isCustom) await db.deleteCustomModel(m.id);
               }
             }),
           ),
@@ -495,11 +811,7 @@ class _HomeState extends State<_Home> {
                         ListTile(
                           title: Text(r.read<String>('title'), maxLines: 2),
                           subtitle: Text(
-                            catalog
-                                .firstWhere(
-                                  (m) => m.id == r.read<String>('model'),
-                                )
-                                .label,
+                            _resolveModel(r.read<String>('model')).label,
                           ),
                           onTap: () => guard(() => open(r.read<int>('id'))),
                           trailing: PopupMenuButton<String>(
@@ -523,7 +835,9 @@ class _HomeState extends State<_Home> {
             children: [
               ListTile(
                 dense: true,
-                leading: const Icon(Icons.memory),
+                leading: Icon(
+                  model.isProprietary ? Icons.shield_outlined : Icons.memory,
+                ),
                 title: Text(model.label),
                 trailing: PopupMenuButton<ChatModel>(
                   tooltip: strings.switchEngine,
@@ -539,16 +853,9 @@ class _HomeState extends State<_Home> {
                       ),
                   ],
                 ),
-                subtitle: Text(
-                  app.files.ready(model)
-                      ? (app.files.vision(model)
-                            ? strings.textAndImages
-                            : model.projector == null
-                            ? strings.textOnlyModel
-                            : strings.textOnly)
-                      : strings.modelRequired,
-                ),
+                subtitle: Text(_modalitySubtitle()),
               ),
+              if (app.files.ready(model)) _quickControlBar(locked),
               Expanded(
                 child: turns.isEmpty
                     ? Center(
@@ -563,8 +870,13 @@ class _HomeState extends State<_Home> {
                         itemCount: turns.length,
                         itemBuilder: (_, i) {
                           final r = turns[i], last = i == turns.length - 1;
-                          final image = r.readNullable<String>('image'),
-                              state = r.read<String>('status');
+                          final image = r.readNullable<String>('image');
+                          final audio = r.readNullable<String>('audio');
+                          final state = r.read<String>('status');
+                          final errorDetail = r.readNullable<String>(
+                            'error_detail',
+                          );
+                          final answer = r.read<String>('answer');
                           return Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
@@ -591,6 +903,16 @@ class _HomeState extends State<_Home> {
                                                 strings.imageUnavailable,
                                               ),
                                             ),
+                                          if (audio != null)
+                                            ActionChip(
+                                              avatar: const Icon(
+                                                Icons.play_arrow,
+                                                size: 16,
+                                              ),
+                                              label: Text(strings.playAudio),
+                                              onPressed: () =>
+                                                  speech.playFile(audio),
+                                            ),
                                           Text(r.read<String>('question')),
                                         ],
                                       ),
@@ -599,27 +921,76 @@ class _HomeState extends State<_Home> {
                                 ),
                               Padding(
                                 padding: const EdgeInsets.symmetric(
-                                  vertical: 12,
+                                  vertical: 10,
                                 ),
-                                child: SelectableText(
-                                  state == 'generating'
-                                      ? (live.isEmpty ? status : live)
-                                      : r.read<String>('answer'),
-                                ),
+                                child: state == 'generating'
+                                    ? ListenableBuilder(
+                                        listenable: generation,
+                                        builder: (_, _) => SelectableText(
+                                          live.isEmpty ? status : live,
+                                        ),
+                                      )
+                                    : SelectableText(answer),
                               ),
-                              if (state != 'complete' && state != 'generating')
-                                Text(switch (state) {
-                                  'stopped' => strings.stopped,
-                                  'interrupted' => strings.interrupted,
-                                  _ => localizedProblem(
-                                    strings,
-                                    Problem.fromCode(
-                                      r.readNullable<String>('error'),
+                              if (state == 'complete' && answer.isNotEmpty)
+                                Row(
+                                  children: [
+                                    ListenableBuilder(
+                                      listenable: speech,
+                                      builder: (_, _) => IconButton(
+                                        visualDensity: VisualDensity.compact,
+                                        tooltip: speech.speaking
+                                            ? strings.stopSpeaking
+                                            : strings.speakReply,
+                                        icon: Icon(
+                                          speech.speaking
+                                              ? Icons.stop_circle_outlined
+                                              : Icons.volume_up_outlined,
+                                          size: 18,
+                                        ),
+                                        onPressed: () => speech.speaking
+                                            ? speech.stopSpeaking()
+                                            : speech.speak(
+                                                answer,
+                                                localeTag: localeTag,
+                                              ),
+                                      ),
                                     ),
-                                    model: model.label,
-                                    generating: true,
-                                  ),
-                                }),
+                                    if (last && _telemetryPill() != null)
+                                      Expanded(child: _telemetryPill()!),
+                                  ],
+                                ),
+                              if (state != 'complete' && state != 'generating')
+                                Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(switch (state) {
+                                      'stopped' => strings.stopped,
+                                      'interrupted' => strings.interrupted,
+                                      _ => localizedProblem(
+                                        strings,
+                                        Problem.fromCode(
+                                          r.readNullable<String>('error'),
+                                        ),
+                                        model: model.label,
+                                        generating: true,
+                                      ),
+                                    }),
+                                    if (errorDetail != null &&
+                                        errorDetail.isNotEmpty)
+                                      Text(
+                                        errorDetail,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall
+                                            ?.copyWith(
+                                              color: Theme.of(
+                                                context,
+                                              ).colorScheme.error,
+                                            ),
+                                      ),
+                                  ],
+                                ),
                               if (last && !busy && state != 'complete')
                                 TextButton(
                                   onPressed: () => send(r),
@@ -629,6 +1000,49 @@ class _HomeState extends State<_Home> {
                           );
                         },
                       ),
+              ),
+              ListenableBuilder(
+                listenable: speech,
+                builder: (_, _) {
+                  if (!speech.recording && !speech.dictating) {
+                    return const SizedBox.shrink();
+                  }
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 4,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const Icon(Icons.mic, color: Colors.red, size: 18),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                speech.recording
+                                    ? strings.recordingAudio
+                                    : strings.listening,
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () => guard(
+                                () => speech.recording
+                                    ? toggleDirectAudioRecord()
+                                    : toggleDictation(),
+                              ),
+                              child: Text(strings.stop),
+                            ),
+                          ],
+                        ),
+                        LinearProgressIndicator(
+                          value: speech.level > 0 ? speech.level : null,
+                        ),
+                      ],
+                    ),
+                  );
+                },
               ),
               if (attachment != null)
                 ListTile(
@@ -643,6 +1057,23 @@ class _HomeState extends State<_Home> {
                     icon: const Icon(Icons.close),
                   ),
                 ),
+              if (audioAttachment != null)
+                ListTile(
+                  leading: IconButton(
+                    tooltip: strings.playAudio,
+                    icon: const Icon(Icons.play_circle_outline),
+                    onPressed: () => speech.playFile(audioAttachment!.path),
+                  ),
+                  title: Text(strings.audioAttached),
+                  trailing: IconButton(
+                    tooltip: strings.removeAudio,
+                    onPressed: () => guard(() async {
+                      await audioAttachment!.delete();
+                      audioAttachment = null;
+                    }),
+                    icon: const Icon(Icons.close),
+                  ),
+                ),
               Padding(
                 padding: const EdgeInsets.all(10),
                 child: Row(
@@ -651,8 +1082,70 @@ class _HomeState extends State<_Home> {
                       tooltip: strings.attachImage,
                       onPressed: locked || !app.files.vision(model)
                           ? null
-                          : () => guard(photo),
+                          : () => guard(() => photo()),
                       icon: const Icon(Icons.add_photo_alternate_outlined),
+                    ),
+                    ListenableBuilder(
+                      listenable: speech,
+                      builder: (_, _) {
+                        final activeMic = speech.recording || speech.dictating;
+                        if (activeMic) {
+                          return IconButton(
+                            tooltip: strings.stopListening,
+                            color: Colors.red,
+                            onPressed: () => guard(
+                              () => speech.recording
+                                  ? toggleDirectAudioRecord()
+                                  : toggleDictation(),
+                            ),
+                            icon: const Icon(Icons.mic),
+                          );
+                        }
+                        if (app.files.audio(model)) {
+                          return PopupMenuButton<String>(
+                            tooltip: strings.recordDirectAudio,
+                            enabled: !locked,
+                            icon: const Icon(Icons.mic_none_outlined),
+                            onSelected: (choice) => guard(() async {
+                              if (choice == 'record') {
+                                await toggleDirectAudioRecord();
+                              } else if (choice == 'dictate') {
+                                await toggleDictation();
+                              } else if (choice == 'wav') {
+                                await attachAudioFile();
+                              } else if (choice == 'camera') {
+                                await photo(camera: true);
+                              }
+                            }),
+                            itemBuilder: (_) => [
+                              PopupMenuItem(
+                                value: 'record',
+                                child: Text(strings.recordDirectAudio),
+                              ),
+                              PopupMenuItem(
+                                value: 'dictate',
+                                child: Text(strings.dictateSpeech),
+                              ),
+                              PopupMenuItem(
+                                value: 'wav',
+                                child: Text(strings.attachAudio),
+                              ),
+                              if (app.files.vision(model))
+                                PopupMenuItem(
+                                  value: 'camera',
+                                  child: Text(strings.takePhoto),
+                                ),
+                            ],
+                          );
+                        }
+                        return IconButton(
+                          tooltip: strings.dictateSpeech,
+                          onPressed: locked
+                              ? null
+                              : () => guard(toggleDictation),
+                          icon: const Icon(Icons.mic_none_outlined),
+                        );
+                      },
                     ),
                     Expanded(
                       child: TextField(

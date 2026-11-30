@@ -18,6 +18,13 @@ String localizedProblem(
   Problem.invalidWeightFile => strings.invalidWeightFile,
   Problem.invalidLoraAdapter => strings.invalidLoraAdapter,
   Problem.loraUnavailable => strings.loraUnavailable,
+  Problem.invalidDrafter => strings.invalidDrafter,
+  Problem.drafterUnavailable => strings.drafterUnavailable,
+  Problem.audioUnavailable => strings.audioUnavailable,
+  Problem.micPermissionDenied => strings.micPermissionDenied,
+  Problem.speechUnavailable => strings.speechUnavailable,
+  Problem.attestationFailed => strings.attestationFailed,
+  Problem.proprietaryInvalid => strings.proprietaryInvalid,
   Problem.importFailed => strings.importFailed,
   Problem.installModelFirst when model != null => strings.installModelFirst(
     model,
@@ -35,5 +42,11 @@ String localizedException(AppLocalizations strings, Object error) {
     _ => null,
   };
   if (problem == null) debugPrint(error.toString());
-  return localizedProblem(strings, problem);
+  final base = localizedProblem(strings, problem);
+  if (error is AppProblem &&
+      error.detail != null &&
+      error.detail!.trim().isNotEmpty) {
+    return '$base (${error.detail!.trim()})';
+  }
+  return base;
 }

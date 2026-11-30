@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 
 import '../data/catalog.dart';
@@ -7,8 +10,13 @@ import '../inference/metrics.dart';
 import '../l10n/app_localizations.dart';
 
 class InferenceStatsView extends StatefulWidget {
-  const InferenceStatsView({super.key, required this.store});
+  const InferenceStatsView({
+    super.key,
+    required this.store,
+    this.models = catalog,
+  });
   final ChatStore store;
+  final List<ChatModel> models;
 
   @override
   State<InferenceStatsView> createState() => _InferenceStatsViewState();
@@ -20,9 +28,23 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
   MtpFilter mtpFilter = MtpFilter.all;
 
   String modelLabel(String id) =>
-      catalog.where((model) => model.id == id).firstOrNull?.label ?? id;
+      widget.models.where((model) => model.id == id).firstOrNull?.label ?? id;
   String engineLabel(String id) =>
       InferenceEngine.values.asNameMap()[id]?.label ?? id;
+
+  Future<void> _export(List<InferenceRun> data, {required bool csv}) async {
+    final text = csv
+        ? [InferenceRun.csvHeader, for (final r in data) r.toCsvRow()].join('\n')
+        : const JsonEncoder.withIndent(
+            '  ',
+          ).convert([for (final r in data) r.toJson()]);
+    await Clipboard.setData(ClipboardData(text: text));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(AppLocalizations.of(context).copiedReport)),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -37,7 +59,10 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
       InferenceMeasure.prefill => strings.prefill,
       InferenceMeasure.tokensPerSecond => strings.tokensPerSecond,
       InferenceMeasure.input => strings.inputTokens,
+      InferenceMeasure.cachedPrompt => strings.cachedPromptTokens,
       InferenceMeasure.output => strings.outputTokens,
+      InferenceMeasure.acceptanceRate => strings.draftAcceptance,
+      InferenceMeasure.peakRss => strings.peakRssMb,
     };
     String groupLabel(StatsGroup? value) => switch (value) {
       null => strings.statsAttempts,
@@ -54,7 +79,27 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
     };
 
     return Scaffold(
-      appBar: AppBar(title: Text(strings.inferenceStats)),
+      appBar: AppBar(
+        title: Text(strings.inferenceStats),
+        actions: [
+          FutureBuilder(
+            future: runs,
+            builder: (context, snap) {
+              final list = snap.data;
+              if (list == null || list.isEmpty) return const SizedBox.shrink();
+              return PopupMenuButton<String>(
+                tooltip: strings.exportJson,
+                icon: const Icon(Icons.download_outlined),
+                onSelected: (fmt) => _export(list, csv: fmt == 'csv'),
+                itemBuilder: (_) => [
+                  PopupMenuItem(value: 'json', child: Text(strings.exportJson)),
+                  PopupMenuItem(value: 'csv', child: Text(strings.exportCsv)),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
       body: FutureBuilder(
         future: runs,
         builder: (context, snapshot) {
@@ -107,6 +152,9 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
                         itemCount: data.length,
                         itemBuilder: (_, index) {
                           final run = data[index];
+                          final specLabel =
+                              run.speculativeMode ??
+                              run.metrics.speculativeMode;
                           return ExpansionTile(
                             title: Text(modelLabel(run.model)),
                             subtitle: Text(
@@ -114,12 +162,18 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
                                 engineLabel(run.engine),
                                 run.metrics.backend?.toUpperCase() ??
                                     strings.unavailableMetric,
-                                if (run.mtpRequested case final enabled?)
+                                if (specLabel != null &&
+                                    specLabel.isNotEmpty &&
+                                    specLabel != 'off')
+                                  'SPEC:$specLabel'
+                                else if (run.mtpRequested case final enabled?)
                                   mtpLabel(
                                     enabled
                                         ? MtpFilter.enabled
                                         : MtpFilter.disabled,
                                   ),
+                                if (run.loraId != null)
+                                  'LoRA:${run.loraId!.substring(0, run.loraId!.length.clamp(0, 8))}',
                                 date.format(run.startedAt),
                               ].join(' · '),
                             ),

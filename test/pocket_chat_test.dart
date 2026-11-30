@@ -29,8 +29,9 @@ class ScriptedRuntime implements ChatRuntime {
     Profile profile,
     List<Exchange> history,
     String text,
-    String? image,
-  ) {
+    String? image, {
+    String? audio,
+  }) {
     questions.add(text);
     profiles.add(profile);
     images.add(image);

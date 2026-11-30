@@ -12,11 +12,25 @@ Future<Profile?> editProfile(
   Profile defaults = const Profile(),
   bool execuTorch = false,
   bool supportsMtp = false,
+  bool supportsLlamaSpeculative = false,
+  bool supportsNpu = false,
+  bool supportsLlamaTuning = false,
   List<LoraAdapter>? adapters,
+  List<DraftModel>? drafters,
 }) => showDialog<Profile>(
   context: context,
-  builder: (_) =>
-      _Editor(initial, title, defaults, execuTorch, supportsMtp, adapters),
+  builder: (_) => _Editor(
+    initial,
+    title,
+    defaults,
+    execuTorch,
+    supportsMtp,
+    supportsLlamaSpeculative,
+    supportsNpu,
+    supportsLlamaTuning,
+    adapters,
+    drafters,
+  ),
 );
 
 class _Editor extends StatefulWidget {
@@ -26,10 +40,16 @@ class _Editor extends StatefulWidget {
     this.defaults,
     this.execuTorch,
     this.supportsMtp,
+    this.supportsLlamaSpeculative,
+    this.supportsNpu,
+    this.supportsLlamaTuning,
     this.adapters,
+    this.drafters,
   );
-  final bool execuTorch, supportsMtp;
+  final bool execuTorch, supportsMtp, supportsLlamaSpeculative, supportsNpu;
+  final bool supportsLlamaTuning;
   final List<LoraAdapter>? adapters;
+  final List<DraftModel>? drafters;
   final Profile profile, defaults;
   final String title;
   @override
@@ -55,7 +75,15 @@ class _EditorState extends State<_Editor> {
       .toList();
   late String backend = p.backend;
   late bool speculativeDecoding = p.speculativeDecoding;
+  late String speculativeMode = p.effectiveSpeculativeMode;
+  late String draftModelId = p.draftModelId ?? '';
+  late int draftMax = p.draftMax;
   late String loraId = p.loraId ?? '';
+  late double loraScale = p.loraScale;
+  late String kvCacheType = p.kvCacheType;
+  late bool flashAttention = p.flashAttention;
+  late double dryMultiplier = p.dryMultiplier;
+  late bool enableThinking = p.enableThinking;
 
   double? parseDecimal(String value) =>
       double.tryParse(value.trim().replaceAll(',', '.'));
@@ -75,7 +103,7 @@ class _EditorState extends State<_Editor> {
       (0, widget.execuTorch ? 1 : 2),
       (0, 1),
       (1, 256),
-      (1024, 16384),
+      (1024, 32768),
       (1, 4096),
       (0, 2147483647),
     ][i];
@@ -100,6 +128,19 @@ class _EditorState extends State<_Editor> {
       strings.seed,
     ];
     final adapters = widget.adapters;
+    final drafters = widget.drafters;
+    final backendOptions = [
+      'cpu',
+      'gpu',
+      if (widget.supportsNpu) 'npu',
+    ];
+    final currentBackend = backendOptions.contains(backend) ? backend : 'cpu';
+
+    final llamaModes = ['off', 'ngram', 'draft', 'mtp'];
+    final currentLlamaMode = llamaModes.contains(speculativeMode)
+        ? speculativeMode
+        : (speculativeMode == 'on' ? 'ngram' : 'off');
+
     return AlertDialog(
       title: Text(widget.title),
       content: Form(
@@ -119,16 +160,84 @@ class _EditorState extends State<_Editor> {
                         : const TextInputType.numberWithOptions(decimal: true),
                     validator: (s) => validate(i, s ?? ''),
                   ),
-              if (widget.supportsMtp)
+              if (widget.supportsMtp && !widget.supportsLlamaSpeculative)
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: Text(strings.mtpTitle),
                   subtitle: Text(strings.mtpSettingHint),
                   value: speculativeDecoding,
-                  onChanged: (enabled) =>
-                      setState(() => speculativeDecoding = enabled),
+                  onChanged: (enabled) => setState(() {
+                    speculativeDecoding = enabled;
+                    speculativeMode = enabled ? 'on' : 'off';
+                  }),
                 ),
-              if (adapters != null)
+              if (widget.supportsLlamaSpeculative) ...[
+                DropdownButtonFormField<String>(
+                  key: ValueKey('spec-$currentLlamaMode'),
+                  initialValue: currentLlamaMode,
+                  isExpanded: true,
+                  decoration: InputDecoration(
+                    labelText: strings.speculativeMode,
+                  ),
+                  items: [
+                    DropdownMenuItem(value: 'off', child: Text(strings.specOff)),
+                    DropdownMenuItem(
+                      value: 'ngram',
+                      child: Text(strings.specNgram),
+                    ),
+                    DropdownMenuItem(
+                      value: 'draft',
+                      child: Text(strings.specDraft),
+                    ),
+                    DropdownMenuItem(value: 'mtp', child: Text(strings.specMtp)),
+                  ],
+                  onChanged: (value) => setState(() {
+                    speculativeMode = value!;
+                    speculativeDecoding = value != 'off';
+                  }),
+                ),
+                if (drafters != null &&
+                    (currentLlamaMode == 'draft' || currentLlamaMode == 'mtp'))
+                  DropdownButtonFormField<String>(
+                    key: ValueKey('draft-$draftModelId'),
+                    initialValue:
+                        draftModelId.isEmpty ||
+                            drafters.any((d) => d.id == draftModelId)
+                        ? draftModelId
+                        : '',
+                    isExpanded: true,
+                    decoration: InputDecoration(labelText: strings.draftModel),
+                    items: [
+                      DropdownMenuItem(
+                        value: '',
+                        child: Text(strings.noDrafter),
+                      ),
+                      for (final d in drafters)
+                        DropdownMenuItem(
+                          value: d.id,
+                          child: Text(
+                            d.label,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ],
+                    onChanged: (value) => setState(() => draftModelId = value!),
+                  ),
+                if (currentLlamaMode != 'off')
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text('${strings.draftMaxTokens}: $draftMax'),
+                    subtitle: Slider(
+                      value: draftMax.toDouble(),
+                      min: 1,
+                      max: 16,
+                      divisions: 15,
+                      label: '$draftMax',
+                      onChanged: (v) => setState(() => draftMax = v.round()),
+                    ),
+                  ),
+              ],
+              if (adapters != null) ...[
                 DropdownButtonFormField<String>(
                   key: ValueKey(loraId),
                   initialValue: loraId,
@@ -153,13 +262,75 @@ class _EditorState extends State<_Editor> {
                   ],
                   onChanged: (id) => setState(() => loraId = id!),
                 ),
+                if (widget.supportsLlamaTuning && loraId.isNotEmpty)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      '${strings.loraScale}: ${loraScale.toStringAsFixed(2)}',
+                    ),
+                    subtitle: Slider(
+                      value: loraScale.clamp(0.0, 2.0),
+                      min: 0.0,
+                      max: 2.0,
+                      divisions: 20,
+                      label: loraScale.toStringAsFixed(2),
+                      onChanged: (v) => setState(() => loraScale = v),
+                    ),
+                  ),
+              ],
+              if (widget.supportsLlamaTuning) ...[
+                DropdownButtonFormField<String>(
+                  key: ValueKey('kv-$kvCacheType'),
+                  initialValue: const ['f16', 'q8_0', 'q4_0'].contains(kvCacheType)
+                      ? kvCacheType
+                      : 'f16',
+                  decoration: InputDecoration(labelText: strings.kvCacheType),
+                  items: const [
+                    DropdownMenuItem(value: 'f16', child: Text('F16 (default)')),
+                    DropdownMenuItem(
+                      value: 'q8_0',
+                      child: Text('Q8_0 (50% KV RAM)'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'q4_0',
+                      child: Text('Q4_0 (25% KV RAM)'),
+                    ),
+                  ],
+                  onChanged: (v) => setState(() => kvCacheType = v!),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(strings.flashAttention),
+                  value: flashAttention,
+                  onChanged: (v) => setState(() => flashAttention = v),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(strings.enableThinking),
+                  value: enableThinking,
+                  onChanged: (v) => setState(() => enableThinking = v),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    '${strings.dryMultiplier}: ${dryMultiplier.toStringAsFixed(2)}',
+                  ),
+                  subtitle: Slider(
+                    value: dryMultiplier.clamp(0.0, 2.0),
+                    min: 0.0,
+                    max: 2.0,
+                    divisions: 20,
+                    onChanged: (v) => setState(() => dryMultiplier = v),
+                  ),
+                ),
+              ],
               if (!widget.execuTorch)
-                DropdownButtonFormField(
-                  key: ValueKey(backend),
-                  initialValue: backend,
+                DropdownButtonFormField<String>(
+                  key: ValueKey(currentBackend),
+                  initialValue: currentBackend,
                   decoration: InputDecoration(labelText: strings.backend),
                   items: [
-                    for (final b in ['cpu', 'gpu'])
+                    for (final b in backendOptions)
                       DropdownMenuItem(value: b, child: Text(b.toUpperCase())),
                   ],
                   onChanged: (b) => setState(() => backend = b!),
@@ -179,7 +350,15 @@ class _EditorState extends State<_Editor> {
             setState(() {
               backend = defaults.backend;
               speculativeDecoding = defaults.speculativeDecoding;
+              speculativeMode = defaults.effectiveSpeculativeMode;
+              draftModelId = defaults.draftModelId ?? '';
+              draftMax = defaults.draftMax;
               loraId = defaults.loraId ?? '';
+              loraScale = defaults.loraScale;
+              kvCacheType = defaults.kvCacheType;
+              flashAttention = defaults.flashAttention;
+              dryMultiplier = defaults.dryMultiplier;
+              enableThinking = defaults.enableThinking;
             });
           },
           child: Text(strings.useDefaults),
@@ -191,6 +370,9 @@ class _EditorState extends State<_Editor> {
         FilledButton(
           onPressed: () {
             if (!form.currentState!.validate()) return;
+            final effectiveMode = widget.supportsLlamaSpeculative
+                ? currentLlamaMode
+                : (widget.supportsMtp && speculativeDecoding ? 'on' : 'off');
             Navigator.pop(
               context,
               Profile(
@@ -201,9 +383,20 @@ class _EditorState extends State<_Editor> {
                 window: int.parse(fields[4].text.trim()),
                 output: int.parse(fields[5].text.trim()),
                 seed: int.tryParse(fields[6].text.trim()),
-                backend: widget.execuTorch ? 'cpu' : backend,
-                speculativeDecoding: widget.supportsMtp && speculativeDecoding,
+                backend: widget.execuTorch ? 'cpu' : currentBackend,
+                speculativeDecoding: effectiveMode != 'off',
+                speculativeMode: effectiveMode,
+                draftModelId:
+                    widget.supportsLlamaSpeculative && draftModelId.isNotEmpty
+                    ? draftModelId
+                    : null,
+                draftMax: draftMax,
                 loraId: adapters != null && loraId.isNotEmpty ? loraId : null,
+                loraScale: loraScale,
+                kvCacheType: kvCacheType,
+                flashAttention: flashAttention,
+                dryMultiplier: dryMultiplier,
+                enableThinking: enableThinking,
               ),
             );
           },
