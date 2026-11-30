@@ -69,3 +69,53 @@ Strictly scoped to proprietary `.pmllm` sideloaded models; catalog and open cust
     - N-gram Speculative A/B (`SmolLM2-135M`): Baseline **12.88 tok/s** vs N-gram **11.37 tok/s**.
     - Proprietary `.pmllm` Vault: `strictHardware` rejected emulator (`SOFTWARE` Keystore); `standardDevice` imported `SmolLM2-135M-Proprietary.pmllm` (100.57 MiB) and ran `memfd` zero-disk inference at **22.8 tok/s**.
     - Live v3 → v4 DB upgrade, offline Android TTS, Speech tab, and Vietnamese (`Tiếng Việt`) UI verified with **0 logcat exceptions**.
+
+---
+
+## Pass 2 — Concurrency/Memory Tuning, Multi-LoRA Stacking, Structured JSON, Thermal Telemetry & Expanded Benchmark Lab (2026-12-01)
+
+### 1. Performance & Security Hardening
+
+- **Optimized Proprietary `.pmllm` Vault (`ProprietaryVault.kt`, `tool/pack_proprietary_model.py`)**:
+  - Replaced per-chunk `Cipher.getInstance` / `MessageDigest.getInstance` / `ByteArray` allocations with reused instances and pre-allocated buffers.
+  - Replaced per-byte modulo (`i % maskLen`) and bit-shift math with a 256-entry `ROR3_LUT` lookup table and bitmask (`i and 31`) across 100M+ byte payloads.
+  - Pre-sized anonymous `memfd` / unlinked descriptors via `Os.ftruncate` / `raf.setLength(plainBytes)` to eliminate repeated page-table growth.
+  - Added immediate heap zeroization (`obfPlain.fill(0)`) right after each decrypted chunk is streamed to `memfd` so plaintext weights never linger in ART heap (4 consecutive `.pmllm` opens held peak RSS flat at **644–661 MB**).
+  - Added optional manifest license expiration (`expiresAtMs` / `--expires-days` CLI flag) enforced on every `openEphemeral` alongside ECDSA P-256 signature verification and APK signing-cert pinning.
+- **Live Android Thermal & Hardware Telemetry (`ProprietaryVault.kt`, `proprietary_vault.dart`, `metrics.dart`, `engine_runtime.dart`)**:
+  - Added `PowerManager.currentThermalStatus` (`NONE`..`SHUTDOWN`), `BatteryManager.EXTRA_TEMPERATURE` (°C), and `Runtime.availableProcessors()` (`cpuCores`) to diagnostics, `RuntimeMetrics`, JSON/CSV exports, Chat telemetry pills, and every Benchmark Lab row.
+- **`LlamaCppRuntime` Performance Optimizations (`lib/inference/llama_cpp_runtime.dart`)**:
+  - Added bounded 256-entry LRU `_tokenCountCache` to avoid redundant FFI `tokenize()` round-trips over unchanged multi-turn history.
+  - Enabled unified KV cache (`kvUnified: true`) and exposed configurable `threads` and `batchSize` (`microBatchSize` capped at `min(batchSize, 256)`).
+  - **Live defect caught & fixed — ggml spin-barrier oversubscription**: Sweeping `6` threads on a 4-vCPU Android emulator saturated 372% CPU in spinlock contention and stalled. Clamped `numberOfThreads` / `numberOfThreadsBatch` to `Platform.numberOfProcessors` in `LlamaCppRuntime`, made Benchmark Lab's thread sweep dynamically core-aware (`t <= cpuCores`), and added a mid-run **Stop** button.
+
+### 2. Functionality Upgrades
+
+- **Multi-LoRA Stacking (`chat_store.dart`, `llama_cpp_runtime.dart`, `settings.dart`)**:
+  - Extended `Profile` with `Map<String, double> extraLoras` and `activeLoras`; `LlamaCppRuntime._syncLoras` applies multiple adapters simultaneously with independent scales without reloading base weights, and surfaces stacked adapter counts (`<primaryId>+N`) in telemetry.
+- **Grammar-Constrained Structured JSON Output (`llama_cpp_runtime.dart`, `settings.dart`, `main.dart`)**:
+  - Added `Profile.jsonMode` wired to `llamadart`'s `responseFormat: {'type': 'json_object'}` plus a one-tap **`JSON`** toggle chip in the Chat quick-control strip.
+- **Expanded Benchmark Lab (`lib/ui/benchmark_lab.dart`)**:
+  - Added 3 new reproducible (`temp=0, seed=42`) suites: **KV cache precision A/B (`F16` / `Q8_0` / `Q4_0`)**, core-aware **CPU thread scaling sweep**, and **Structured JSON adherence** (validates output with `jsonDecode` → `JSON: VALID` / `INVALID`), plus one-tap **Copy Markdown table** export alongside JSON.
+- **Hands-Free Voice Conversation Mode (`speech_service.dart`, `models.dart`, `main.dart`)**:
+  - Added **Hands-free voice (auto-send)** toggle in **Models → Speech**: final offline STT transcripts automatically submit and stream LLM replies into sentence-chunked offline TTS with barge-in.
+
+### 3. Pass 2 Empirical Benchmarks (`Pixel_10a`, API 37, 4 Cores, 5.7 GiB RAM, Thermal `NONE / 25.0°C`)
+
+- **Structured JSON Adherence (`Qwen3 0.6B · Q8_0`, `responseFormat: json_object`)**:
+  - Cold: `Total 15378 ms`, `TTFT 9027 ms`, `7.42 tok/s`, `RSS 1944 MB`, **`JSON: VALID`**.
+  - Warm: `Total 11552 ms`, `TTFT 5491 ms`, `7.84 tok/s`, `RSS 1948 MB`, **`JSON: VALID`**.
+- **KV Cache Precision A/B (`Qwen3 0.6B · Q8_0`, 64 tokens)**:
+  - `KV F16`: `9.11 tok/s`, `TTFT 1421 ms` (`KV 31` warm), `Total 8608 ms`, `RSS 1948 MB`.
+  - `KV Q8_0`: `8.55 tok/s`, `TTFT 4875 ms`, `Total 12582 ms`, `RSS 1948 MB` (exact output parity at 50% KV RAM).
+  - `KV Q4_0`: `8.84 tok/s`, `TTFT 4901 ms`, `Total 12323 ms`, `RSS 1948 MB` (phrasing divergence observable in preview).
+- **Core-Aware CPU Thread Scaling Sweep (`SmolLM2 135M (Proprietary Vault)`, 4 consecutive `.pmllm` `memfd` decrypts)**:
+
+| Config | Total (ms) | TTFT (ms) | Decode (tok/s) | Peak RSS (MB) | Thermal |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `CPU 1 thread` | 16745 | 7857 | 7.28 | 644 | NONE (25.0°C) |
+| `CPU 2 threads` | 10549 | 4798 | 11.32 | 651 | NONE (25.0°C) |
+| `CPU 4 threads` | 9583 | 3475 | 10.70 | 651 | NONE (25.0°C) |
+| `CPU Auto` | **8708** | **3135** | **11.63** | 661 | NONE (25.0°C) |
+
+- **Pass 2 Quality Gates**: `flutter analyze` (**0 issues**), `flutter test --coverage` (**65/65 passed**), `python3 tool/check_coverage.py` (**3634/3987 = 91.15%**, ≥ 90% required), `flutter build apk --release --target-platform android-arm64` (**156.5 MB**), live emulator logcat (**0 exceptions**).

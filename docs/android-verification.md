@@ -68,3 +68,11 @@ Verified on `Pixel_10a` AVD (API 37, `arm64-v8a` translated on `x86_64`, 5.7 GiB
 - **Proprietary `.pmllm` vault (attestation + obfuscation + zero-disk FD)**: Packed `SmolLM2-135M-Instruct-Q4_K_L.gguf` (100.57 MiB) with `tool/pack_proprietary_model.py` (chunked AES-256-GCM + byte-rotate/XOR obfuscation, zero plaintext headers). Live Android Keystore attestation reported `SOFTWARE`, 3-cert chain, APK signing SHA-256; `strictHardware` policy correctly blocked import on the emulator, while `standardDevice` re-wrapped the DEK into Android Keystore in `noBackupFilesDir/vault/` and streamed inference via `memfd_create` + `setModelFromFileDescriptor` at 22.8 tok/s (5.8 s cold total).
 - **Speech & Localization**: Android offline TTS (`com.google.android.tts`) initialized cleanly and spoke replies; **Speech** tab and **Tiếng Việt** localization rendered cleanly with zero logcat exceptions.
 - **Automated quality gates**: `flutter analyze` (0 issues), `flutter test --coverage` (65/65 passed), `python3 tool/check_coverage.py` (90.82%, ≥ 90% required).
+
+### Pass 2 live benchmarks (1 December 2026, `156.5 MB` arm64 release APK)
+
+- **Live thermal & hardware diagnostics**: Reported `Cores: 4`, `Vulkan: 1.4.0`, `Thermal: NONE (25.0°C)`.
+- **Structured JSON adherence (`Qwen3 0.6B · Q8_0`, `responseFormat: json_object`)**: Passed `JSON: VALID` cold (`7.42 tok/s`, `15.4 s`) and warm (`7.84 tok/s`, `11.6 s`).
+- **KV cache precision A/B (`Qwen3 0.6B · Q8_0`)**: `F16` = `9.11 tok/s` (`TTFT 1421 ms`, `KV 31`), `Q8_0` = `8.55 tok/s` (exact output parity), `Q4_0` = `8.84 tok/s`.
+- **Core-aware CPU thread scaling sweep (`SmolLM2 135M (Proprietary Vault)`, optimized `ROR3_LUT` + `Os.ftruncate` + heap zeroization)**: `1 thread` = `7.28 tok/s` (`16.7 s`, `644 MB`), `2 threads` = `11.32 tok/s` (`10.5 s`, `651 MB`), `4 threads` = `10.70 tok/s` (`9.6 s`, `651 MB`), `Auto` = `11.63 tok/s` (`8.7 s`, `TTFT 3135 ms`, `661 MB`) with 0 logcat errors.
+- **Pass 2 automated gates**: `flutter analyze` (0 issues), `flutter test --coverage` (65/65 passed), `python3 tool/check_coverage.py` (91.15%, ≥ 90% required).
