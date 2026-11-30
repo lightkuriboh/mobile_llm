@@ -16,22 +16,32 @@ class MainActivity : FlutterActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val cancelled = AtomicBoolean(false)
     private lateinit var files: MethodChannel
+    private lateinit var speech: SpeechBridge
+    private lateinit var vault: ProprietaryVault
     private class InvalidArtifact : Exception()
     private var picking: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
-        files = MethodChannel(engine.dartExecutor.binaryMessenger, "pocket/files")
+        val messenger = engine.dartExecutor.binaryMessenger
+        speech = SpeechBridge(this).also { it.register(messenger) }
+        vault = ProprietaryVault(this).also { it.register(messenger) }
+        files = MethodChannel(messenger, "pocket/files")
         files.setMethodCallHandler { call, result ->
             when (call.method) {
                 "space" -> result.success(StatFs(filesDir.path).availableBytes)
                 "pick" -> {
                     if (picking != null) { result.error("busy", "Picker already open", null); return@setMethodCallHandler }
                     picking = result
-                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                        type = "*/*"
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                    }, 792)
+                    try {
+                        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            type = "*/*"
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                        }, 792)
+                    } catch (e: Exception) {
+                        picking = null
+                        result.error("importFailed", e.message, null)
+                    }
                 }
                 "cancel" -> { cancelled.set(true); result.success(null) }
                 "copy", "copyAdapter" -> {
@@ -96,5 +106,23 @@ class MainActivity : FlutterActivity() {
             picking?.success(if (resultCode == Activity.RESULT_OK) data?.data?.toString() else null)
             picking = null
         }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (::speech.isInitialized && speech.onRequestPermissionsResult(requestCode, grantResults)) {
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    override fun onDestroy() {
+        if (::speech.isInitialized) speech.dispose()
+        if (::vault.isInitialized) vault.dispose()
+        worker.shutdownNow()
+        super.onDestroy()
     }
 }
