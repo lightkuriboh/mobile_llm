@@ -14,6 +14,8 @@ class RuntimeMetrics {
     this.acceptedDraftTokens,
     this.loraId,
     this.peakRssMb,
+    this.thermalStatus,
+    this.batteryTempC,
   });
 
   final String? backend;
@@ -23,6 +25,8 @@ class RuntimeMetrics {
   final int? draftTokens, acceptedDraftTokens;
   final String? loraId;
   final double? peakRssMb;
+  final String? thermalStatus;
+  final double? batteryTempC;
 
   double? get acceptanceRate {
     final drafted = draftTokens;
@@ -44,6 +48,8 @@ class RuntimeMetrics {
     int? acceptedDraftTokens,
     String? loraId,
     double? peakRssMb,
+    String? thermalStatus,
+    double? batteryTempC,
   }) => RuntimeMetrics(
     backend: backend ?? this.backend,
     inputTokens: inputTokens ?? this.inputTokens,
@@ -57,6 +63,8 @@ class RuntimeMetrics {
     acceptedDraftTokens: acceptedDraftTokens ?? this.acceptedDraftTokens,
     loraId: loraId ?? this.loraId,
     peakRssMb: peakRssMb ?? this.peakRssMb,
+    thermalStatus: thermalStatus ?? this.thermalStatus,
+    batteryTempC: batteryTempC ?? this.batteryTempC,
   );
 }
 
@@ -110,13 +118,16 @@ class InferenceRun {
     'acceptanceRatePct': metrics.acceptanceRate,
     'loraId': loraId ?? metrics.loraId,
     'peakRssMb': metrics.peakRssMb,
+    if (metrics.thermalStatus != null) 'thermalStatus': metrics.thermalStatus,
+    if (metrics.batteryTempC != null) 'batteryTempC': metrics.batteryTempC,
   };
 
   static const csvHeader =
       'started_at,model,engine,preferred_backend,backend,status,elapsed_ms,'
       'ttft_ms,engine_ttft_ms,prefill_ms,tokens_per_second,input_tokens,'
       'cached_prompt_tokens,output_tokens,mtp_requested,speculative_mode,'
-      'draft_tokens,accepted_draft_tokens,acceptance_rate_pct,lora_id,peak_rss_mb';
+      'draft_tokens,accepted_draft_tokens,acceptance_rate_pct,lora_id,peak_rss_mb,'
+      'thermal_status,battery_temp_c';
 
   String toCsvRow() {
     String cell(Object? value) {
@@ -150,6 +161,8 @@ class InferenceRun {
       metrics.acceptanceRate?.toStringAsFixed(1),
       loraId ?? metrics.loraId,
       metrics.peakRssMb?.toStringAsFixed(1),
+      metrics.thermalStatus,
+      metrics.batteryTempC?.toStringAsFixed(1),
     ].map(cell).join(',');
   }
 }

@@ -55,8 +55,12 @@ class EngineRuntime implements ChatRuntime, MeasuredRuntime {
     if (!_stopped && runtime is MeasuredRuntime) {
       final base = (runtime as MeasuredRuntime).lastMetrics;
       final mem = await vault?.memoryStats();
-      if (base != null && mem != null && mem.peakRssMb > 0) {
-        _enrichedMetrics = base.copyWith(peakRssMb: mem.peakRssMb);
+      if (base != null && mem != null) {
+        _enrichedMetrics = base.copyWith(
+          peakRssMb: mem.peakRssMb > 0 ? mem.peakRssMb : null,
+          thermalStatus: mem.thermalStatus,
+          batteryTempC: mem.batteryTempC,
+        );
       }
     }
   }

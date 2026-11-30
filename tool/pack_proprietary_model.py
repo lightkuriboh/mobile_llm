@@ -23,6 +23,7 @@ import os
 import struct
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 MAGIC = b"PMLLM\x01"
@@ -276,6 +277,7 @@ def pack(args: argparse.Namespace) -> None:
             "dekIv": base64.b64encode(dek_iv).decode("ascii"),
             "publisherPubKeySpki": base64.b64encode(pub_der).decode("ascii"),
             "expectedSigningCert": args.signing_cert or "",
+            "expiresAtMs": (int(time.time() * 1000) + int(args.expires_days * 86400 * 1000)) if args.expires_days else 0,
             "embeddedVision": args.embedded_vision,
             "embeddedAudio": args.embedded_audio,
             "supportsMtp": args.supports_mtp,
@@ -381,6 +383,7 @@ def main() -> None:
     p.add_argument("--passphrase", default=DEFAULT_PASSPHRASE)
     p.add_argument("--key", help="Publisher ECDSA P-256 PEM private key (auto-generated if omitted)")
     p.add_argument("--signing-cert", default="", help="Optional expected Android APK signing cert SHA-256")
+    p.add_argument("--expires-days", type=float, default=0, help="Optional license expiration in days from now (0 = never)")
     p.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
     p.add_argument("--embedded-vision", action="store_true")
     p.add_argument("--embedded-audio", action="store_true")

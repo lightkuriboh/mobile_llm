@@ -160,6 +160,7 @@ class EphemeralModelHandle {
     required this.procPath,
     required this.size,
     required this.attestation,
+    this.decryptMs,
   });
 
   final String handleId;
@@ -167,21 +168,26 @@ class EphemeralModelHandle {
   final String procPath;
   final int size;
   final AttestationReport attestation;
+  final double? decryptMs;
 }
 
-/// Live process memory & host hardware capabilities reported by Android.
+/// Live process memory, thermal posture, and host hardware capabilities reported by Android.
 class DeviceMemoryStats {
   const DeviceMemoryStats({
     required this.rssMb,
     required this.peakRssMb,
     required this.availableRamMb,
     required this.totalRamMb,
+    this.thermalStatus,
+    this.batteryTempC,
   });
 
   final double rssMb;
   final double peakRssMb;
   final double availableRamMb;
   final double totalRamMb;
+  final String? thermalStatus;
+  final double? batteryTempC;
 }
 
 class DeviceHardwareInfo {
@@ -194,16 +200,22 @@ class DeviceHardwareInfo {
     required this.availableRamMb,
     required this.vulkanVersion,
     required this.isEmulator,
+    this.cpuCores = 0,
+    this.thermalStatus,
+    this.batteryTempC,
   });
 
   final String model;
   final String soc;
   final List<String> abis;
   final int sdkInt;
+  final int cpuCores;
   final double totalRamMb;
   final double availableRamMb;
   final String vulkanVersion;
   final bool isEmulator;
+  final String? thermalStatus;
+  final double? batteryTempC;
 
   factory DeviceHardwareInfo.fromMap(Map<Object?, Object?> raw) =>
       DeviceHardwareInfo(
@@ -213,10 +225,13 @@ class DeviceHardwareInfo {
             .map((e) => e.toString())
             .toList(),
         sdkInt: (raw['sdkInt'] as num?)?.toInt() ?? 0,
+        cpuCores: (raw['cpuCores'] as num?)?.toInt() ?? 0,
         totalRamMb: (raw['totalRamMb'] as num?)?.toDouble() ?? 0,
         availableRamMb: (raw['availableRamMb'] as num?)?.toDouble() ?? 0,
         vulkanVersion: (raw['vulkanVersion'] as String?) ?? 'Unavailable',
         isEmulator: raw['isEmulator'] == true,
+        thermalStatus: raw['thermalStatus'] as String?,
+        batteryTempC: (raw['batteryTempC'] as num?)?.toDouble(),
       );
 }
 
@@ -332,6 +347,7 @@ class ProprietaryVaultService {
         fd: (raw['fd'] as num).toInt(),
         procPath: raw['procPath'] as String,
         size: (raw['size'] as num).toInt(),
+        decryptMs: (raw['decryptMs'] as num?)?.toDouble(),
         attestation: AttestationReport.fromMap(
           (raw['attestation'] as Map<Object?, Object?>?) ?? const {},
         ),
@@ -375,6 +391,8 @@ class ProprietaryVaultService {
         peakRssMb: (raw['peakRssMb'] as num?)?.toDouble() ?? 0,
         availableRamMb: (raw['availableRamMb'] as num?)?.toDouble() ?? 0,
         totalRamMb: (raw['totalRamMb'] as num?)?.toDouble() ?? 0,
+        thermalStatus: raw['thermalStatus'] as String?,
+        batteryTempC: (raw['batteryTempC'] as num?)?.toDouble(),
       );
     } on PlatformException {
       return null;

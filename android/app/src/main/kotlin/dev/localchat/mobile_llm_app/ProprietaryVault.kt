@@ -3,11 +3,15 @@ package dev.localchat.mobile_llm_app
 import android.app.Activity
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.system.Os
@@ -71,6 +75,9 @@ class ProprietaryVault(private val activity: Activity) {
         private const val ATTESTATION_OID = "1.3.6.1.4.1.11129.2.1.17"
         private const val DEFAULT_DEV_PASSPHRASE = "pmllm-dev-provisioning-key"
         private const val MEMFD_THRESHOLD_BYTES = 256L * 1024L * 1024L
+        private val ROR3_LUT = ByteArray(256) { i -> (((i ushr 3) or (i shl 5)) and 0xff).toByte() }
+        private val CHUNK_KEY_LABEL = "pmllm-chunk-key-v1".toByteArray(Charsets.US_ASCII)
+        private val OBF_LABEL = "pmllm-obf-v1".toByteArray(Charsets.US_ASCII)
     }
 
     fun register(messenger: BinaryMessenger) {
@@ -585,8 +592,14 @@ class ProprietaryVault(private val activity: Activity) {
 
             val policy = policyOverride ?: binding.optString("policy", manifest.optString("policy", "standardDevice"))
             val expectedCert = manifest.optString("expectedSigningCert", "")
+            val expiresAtMs = manifest.optLong("expiresAtMs", 0L)
+            if (expiresAtMs > 0L && System.currentTimeMillis() > expiresAtMs) {
+                throw VaultException("attestationFailed", "Proprietary model license expired")
+            }
             val attestation = runAttestation(nonce)
             enforcePolicy(policy, expectedCert.ifEmpty { null }, attestation)
+
+            val decryptStartNs = System.nanoTime()
 
             // Unwrap DEK via non-exportable Android Keystore key.
             val ksAlias = binding.getString("keystoreAlias")
@@ -606,29 +619,37 @@ class ProprietaryVault(private val activity: Activity) {
             val chunkCount = manifest.getInt("chunkCount")
             val obfSalt = Base64.decode(manifest.getString("obfuscationSalt"), Base64.NO_WRAP)
 
-            // Allocate anonymous unlinked FD (zero visible file on disk).
+            // Allocate anonymous unlinked FD (zero visible file on disk) and pre-size.
             val pfd = allocateAnonymousFd(modelId, plainBytes)
             try {
                 val digest = MessageDigest.getInstance("SHA-256")
+                val helperMd = MessageDigest.getInstance("SHA-256")
+                val dec = Cipher.getInstance("AES/GCM/NoPadding")
+                val iv = ByteArray(12)
+                val idxBuf = ByteArray(4)
+                var cipherBuf = ByteArray(0)
                 var written = 0L
                 val outStream = FileOutputStream(pfd.fileDescriptor)
                 for (index in 0 until chunkCount) {
                     val cipherLen = dataIn.readInt()
-                    val iv = ByteArray(12)
                     dataIn.readFully(iv)
-                    val cipherBytes = ByteArray(cipherLen)
-                    dataIn.readFully(cipherBytes)
+                    if (cipherBuf.size < cipherLen) {
+                        cipherBuf = ByteArray(cipherLen)
+                    }
+                    dataIn.readFully(cipherBuf, 0, cipherLen)
 
-                    val chunkKey = deriveChunkKey(dek, index, obfSalt)
-                    val dec = Cipher.getInstance("AES/GCM/NoPadding")
+                    writeIntBe(idxBuf, index)
+                    val chunkKey = deriveChunkKey(helperMd, dek, idxBuf, obfSalt)
                     dec.init(Cipher.DECRYPT_MODE, SecretKeySpec(chunkKey, "AES"), GCMParameterSpec(128, iv))
-                    val obfPlain = dec.doFinal(cipherBytes)
+                    val obfPlain = dec.doFinal(cipherBuf, 0, cipherLen)
                     chunkKey.fill(0)
 
-                    deobfuscateInPlace(obfPlain, index, obfSalt)
+                    deobfuscateInPlace(helperMd, obfPlain, idxBuf, obfSalt)
                     digest.update(obfPlain)
                     outStream.write(obfPlain)
                     written += obfPlain.size
+                    // Immediately scrub decrypted plaintext weights from JVM heap.
+                    obfPlain.fill(0)
                 }
                 outStream.flush()
                 dek.fill(0)
@@ -644,6 +665,7 @@ class ProprietaryVault(private val activity: Activity) {
                 throw e
             }
 
+            val decryptMs = (System.nanoTime() - decryptStartNs) / 1_000_000.0
             val handleId = UUID.randomUUID().toString()
             openHandles[handleId] = pfd
             val rawFd = pfd.fd
@@ -652,6 +674,7 @@ class ProprietaryVault(private val activity: Activity) {
                 "fd" to rawFd,
                 "procPath" to "/proc/self/fd/$rawFd",
                 "size" to plainBytes,
+                "decryptMs" to decryptMs,
                 "attestation" to attestation,
             )
         }
@@ -661,6 +684,7 @@ class ProprietaryVault(private val activity: Activity) {
         if (plainBytes <= MEMFD_THRESHOLD_BYTES && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
                 val fd: FileDescriptor = Os.memfd_create("pmllm_$modelId", 0)
+                runCatching { Os.ftruncate(fd, plainBytes) }
                 return ParcelFileDescriptor.dup(fd).also { Os.close(fd) }
             } catch (_: Exception) {
                 // Fall back to immediately-unlinked anonymous cache FD.
@@ -669,6 +693,7 @@ class ProprietaryVault(private val activity: Activity) {
         val tmp = File(activity.cacheDir, ".pmllm_${UUID.randomUUID()}")
         val raf = RandomAccessFile(tmp, "rw")
         Os.chmod(tmp.path, 0x180) // 0600
+        runCatching { raf.setLength(plainBytes) }
         val pfd = ParcelFileDescriptor.dup(raf.fd)
         raf.close()
         // Immediately unlink directory entry while holding open FD: zero named
@@ -677,31 +702,81 @@ class ProprietaryVault(private val activity: Activity) {
         return pfd
     }
 
-    private fun deriveChunkKey(dek: ByteArray, chunkIndex: Int, salt: ByteArray): ByteArray {
-        val md = MessageDigest.getInstance("SHA-256")
+    private fun writeIntBe(buf: ByteArray, value: Int) {
+        buf[0] = (value ushr 24).toByte()
+        buf[1] = (value ushr 16).toByte()
+        buf[2] = (value ushr 8).toByte()
+        buf[3] = value.toByte()
+    }
+
+    private fun deriveChunkKey(
+        md: MessageDigest,
+        dek: ByteArray,
+        idxBuf: ByteArray,
+        salt: ByteArray,
+    ): ByteArray {
+        md.reset()
         md.update(dek)
         md.update(salt)
-        md.update(ByteBuffer.allocate(4).putInt(chunkIndex).array())
-        md.update("pmllm-chunk-key-v1".toByteArray(Charsets.US_ASCII))
+        md.update(idxBuf)
+        md.update(CHUNK_KEY_LABEL)
         return md.digest()
     }
 
-    private fun deobfuscateInPlace(data: ByteArray, chunkIndex: Int, salt: ByteArray) {
-        val md = MessageDigest.getInstance("SHA-256")
+    private fun deobfuscateInPlace(
+        md: MessageDigest,
+        data: ByteArray,
+        idxBuf: ByteArray,
+        salt: ByteArray,
+    ) {
+        md.reset()
         md.update(salt)
-        md.update(ByteBuffer.allocate(4).putInt(chunkIndex).array())
-        md.update("pmllm-obf-v1".toByteArray(Charsets.US_ASCII))
-        val mask = md.digest()
-        val maskLen = mask.size
-        for (i in data.indices) {
-            // Reverse obfuscation: un-XOR mask then rotate-right 3 bits.
-            val x = (data[i].toInt() xor mask[i % maskLen].toInt()) and 0xff
-            val orig = ((x ushr 3) or (x shl 5)) and 0xff
-            data[i] = orig.toByte()
+        md.update(idxBuf)
+        md.update(OBF_LABEL)
+        val mask = md.digest() // Always 32 bytes (SHA-256).
+        val lut = ROR3_LUT
+        var i = 0
+        val n = data.size
+        while (i < n) {
+            val x = (data[i].toInt() xor mask[i and 31].toInt()) and 0xff
+            data[i] = lut[x]
+            i++
         }
     }
 
-    // --- 4. Live Memory & Hardware Capabilities ---
+    // --- 4. Live Memory, Thermal & Hardware Capabilities ---
+
+    private fun readThermalStatus(): String {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val pm = activity.getSystemService(Context.POWER_SERVICE) as PowerManager
+                when (pm.currentThermalStatus) {
+                    PowerManager.THERMAL_STATUS_NONE -> "NONE"
+                    PowerManager.THERMAL_STATUS_LIGHT -> "LIGHT"
+                    PowerManager.THERMAL_STATUS_MODERATE -> "MODERATE"
+                    PowerManager.THERMAL_STATUS_SEVERE -> "SEVERE"
+                    PowerManager.THERMAL_STATUS_CRITICAL -> "CRITICAL"
+                    PowerManager.THERMAL_STATUS_EMERGENCY -> "EMERGENCY"
+                    PowerManager.THERMAL_STATUS_SHUTDOWN -> "SHUTDOWN"
+                    else -> "UNKNOWN"
+                }
+            } else {
+                "UNSUPPORTED"
+            }
+        } catch (_: Exception) {
+            "UNKNOWN"
+        }
+    }
+
+    private fun readBatteryTempC(): Double? {
+        return try {
+            val intent = activity.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val tenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+            if (tenths != null && tenths != Int.MIN_VALUE && tenths > -500) tenths / 10.0 else null
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     private fun readMemoryStats(): Map<String, Any> {
         var rssKb = 0L
@@ -718,12 +793,15 @@ class ProprietaryVault(private val activity: Activity) {
         val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
-        return mapOf(
+        val out = mutableMapOf<String, Any>(
             "rssMb" to (rssKb / 1024.0),
             "peakRssMb" to (hwmKb / 1024.0),
             "availableRamMb" to (memInfo.availMem / (1024.0 * 1024.0)),
             "totalRamMb" to (memInfo.totalMem / (1024.0 * 1024.0)),
+            "thermalStatus" to readThermalStatus(),
         )
+        readBatteryTempC()?.let { out["batteryTempC"] = it }
+        return out
     }
 
     private fun parseStatusKb(line: String): Long =
@@ -742,16 +820,20 @@ class ProprietaryVault(private val activity: Activity) {
         } else {
             "Unavailable"
         }
-        return mapOf(
+        val out = mutableMapOf<String, Any>(
             "model" to "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
             "soc" to soc,
             "abis" to Build.SUPPORTED_ABIS.toList(),
             "sdkInt" to Build.VERSION.SDK_INT,
+            "cpuCores" to Runtime.getRuntime().availableProcessors(),
             "totalRamMb" to (memInfo.totalMem / (1024.0 * 1024.0)),
             "availableRamMb" to (memInfo.availMem / (1024.0 * 1024.0)),
             "vulkanVersion" to vulkanVersion,
             "isEmulator" to detectEmulator(),
+            "thermalStatus" to readThermalStatus(),
         )
+        readBatteryTempC()?.let { out["batteryTempC"] = it }
+        return out
     }
 
     private fun sha256Hex(bytes: ByteArray): String =
