@@ -187,5 +187,14 @@
   "installNeuralStt": "Cài đặt Moonshine STT",
   "installNeuralTts": "Cài đặt Matcha TTS",
   "speechRate": "Tốc độ đọc",
-  "enableThinking": "Chế độ suy luận (thinking)"
+  "enableThinking": "Chế độ suy luận (thinking)",
+  "cpuThreads": "Luồng CPU",
+  "batchSize": "Kích thước batch prompt",
+  "jsonOutputMode": "Chế độ JSON có cấu trúc",
+  "stackedLoras": "Xếp chồng thêm LoRA",
+  "handsFreeVoice": "Hội thoại rảnh tay (tự gửi)",
+  "kvQuantBench": "So sánh bộ nhớ KV (F16/Q8/Q4)",
+  "threadSweepBench": "Quét số luồng CPU",
+  "jsonModeBench": "Kiểm tra tuân thủ JSON",
+  "exportMarkdown": "Chép bảng Markdown"
 }

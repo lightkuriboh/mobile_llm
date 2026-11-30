@@ -84,6 +84,10 @@ class _EditorState extends State<_Editor> {
   late bool flashAttention = p.flashAttention;
   late double dryMultiplier = p.dryMultiplier;
   late bool enableThinking = p.enableThinking;
+  late int threads = p.threads;
+  late int batchSize = p.batchSize;
+  late bool jsonMode = p.jsonMode;
+  late Map<String, double> extraLoras = Map<String, double>.from(p.extraLoras);
 
   double? parseDecimal(String value) =>
       double.tryParse(value.trim().replaceAll(',', '.'));
@@ -277,6 +281,35 @@ class _EditorState extends State<_Editor> {
                       onChanged: (v) => setState(() => loraScale = v),
                     ),
                   ),
+                if (widget.supportsLlamaTuning &&
+                    loraId.isNotEmpty &&
+                    adapters.length > 1) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      strings.stackedLoras,
+                      style: Theme.of(context).textTheme.labelMedium,
+                    ),
+                  ),
+                  for (final adapter in adapters)
+                    if (adapter.id != loraId)
+                      CheckboxListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          adapter.label,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        value: extraLoras.containsKey(adapter.id),
+                        onChanged: (checked) => setState(() {
+                          if (checked == true) {
+                            extraLoras[adapter.id] = 0.7;
+                          } else {
+                            extraLoras.remove(adapter.id);
+                          }
+                        }),
+                      ),
+                ],
               ],
               if (widget.supportsLlamaTuning) ...[
                 DropdownButtonFormField<String>(
@@ -284,6 +317,7 @@ class _EditorState extends State<_Editor> {
                   initialValue: const ['f16', 'q8_0', 'q4_0'].contains(kvCacheType)
                       ? kvCacheType
                       : 'f16',
+                  isExpanded: true,
                   decoration: InputDecoration(labelText: strings.kvCacheType),
                   items: const [
                     DropdownMenuItem(value: 'f16', child: Text('F16 (default)')),
@@ -298,6 +332,40 @@ class _EditorState extends State<_Editor> {
                   ],
                   onChanged: (v) => setState(() => kvCacheType = v!),
                 ),
+                DropdownButtonFormField<int>(
+                  key: ValueKey('threads-$threads'),
+                  initialValue: const [0, 2, 4, 6, 8].contains(threads)
+                      ? threads
+                      : 0,
+                  isExpanded: true,
+                  decoration: InputDecoration(labelText: strings.cpuThreads),
+                  items: const [
+                    DropdownMenuItem(value: 0, child: Text('Auto')),
+                    DropdownMenuItem(value: 2, child: Text('2 threads')),
+                    DropdownMenuItem(value: 4, child: Text('4 threads')),
+                    DropdownMenuItem(value: 6, child: Text('6 threads')),
+                    DropdownMenuItem(value: 8, child: Text('8 threads')),
+                  ],
+                  onChanged: (v) => setState(() => threads = v!),
+                ),
+                DropdownButtonFormField<int>(
+                  key: ValueKey('batch-$batchSize'),
+                  initialValue: const [0, 128, 256, 512, 1024].contains(
+                        batchSize,
+                      )
+                      ? batchSize
+                      : 0,
+                  isExpanded: true,
+                  decoration: InputDecoration(labelText: strings.batchSize),
+                  items: const [
+                    DropdownMenuItem(value: 0, child: Text('Auto')),
+                    DropdownMenuItem(value: 128, child: Text('128')),
+                    DropdownMenuItem(value: 256, child: Text('256')),
+                    DropdownMenuItem(value: 512, child: Text('512')),
+                    DropdownMenuItem(value: 1024, child: Text('1024')),
+                  ],
+                  onChanged: (v) => setState(() => batchSize = v!),
+                ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: Text(strings.flashAttention),
@@ -309,6 +377,12 @@ class _EditorState extends State<_Editor> {
                   title: Text(strings.enableThinking),
                   value: enableThinking,
                   onChanged: (v) => setState(() => enableThinking = v),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(strings.jsonOutputMode),
+                  value: jsonMode,
+                  onChanged: (v) => setState(() => jsonMode = v),
                 ),
                 ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -359,6 +433,10 @@ class _EditorState extends State<_Editor> {
               flashAttention = defaults.flashAttention;
               dryMultiplier = defaults.dryMultiplier;
               enableThinking = defaults.enableThinking;
+              threads = defaults.threads;
+              batchSize = defaults.batchSize;
+              jsonMode = defaults.jsonMode;
+              extraLoras = Map<String, double>.from(defaults.extraLoras);
             });
           },
           child: Text(strings.useDefaults),
@@ -397,6 +475,17 @@ class _EditorState extends State<_Editor> {
                 flashAttention: flashAttention,
                 dryMultiplier: dryMultiplier,
                 enableThinking: enableThinking,
+                threads: threads,
+                batchSize: batchSize,
+                jsonMode: jsonMode,
+                extraLoras: adapters != null && loraId.isNotEmpty
+                    ? {
+                        for (final e in extraLoras.entries)
+                          if (e.key != loraId &&
+                              adapters.any((a) => a.id == e.key))
+                            e.key: e.value,
+                      }
+                    : const {},
               ),
             );
           },

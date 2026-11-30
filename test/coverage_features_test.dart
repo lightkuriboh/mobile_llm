@@ -635,8 +635,12 @@ void main() {
 
     await tapIo(tester, find.text('Speech'));
     expect(find.text('Voice replies (TTS)'), findsOneWidget);
-    await tapIo(tester, find.byType(Switch));
+    await tapIo(tester, find.text('Hands-free voice (auto-send)'));
+    expect(speech.handsFreeVoice, true);
     expect(speech.autoSpeak, true);
+    await tapIo(tester, find.text('Voice replies (TTS)'));
+    expect(speech.autoSpeak, false);
+    expect(speech.handsFreeVoice, false);
 
     await tapIo(tester, find.text('Catalog'));
 
@@ -716,7 +720,8 @@ void main() {
     await tapIo(tester, find.byTooltip('Switch inference engine'));
     await tapIo(tester, find.textContaining('Qwen3 0.6B').last);
 
-    // Quick control strip: toggle Voice replies (TTS), cycle Spec chip, swap LoRA chip.
+    // Quick control strip: toggle JSON mode, toggle Voice replies, cycle Spec chip, swap LoRA chip.
+    await tapIo(tester, find.text('JSON'));
     await tapIo(tester, find.text('Voice replies (TTS)'));
     expect(speech.autoSpeak, true);
 
@@ -840,7 +845,10 @@ void main() {
                   defaults: const Profile(),
                   supportsLlamaSpeculative: true,
                   supportsLlamaTuning: true,
-                  adapters: const [(id: 'lora1', label: 'Adapter 1')],
+                  adapters: const [
+                    (id: 'lora1', label: 'Adapter 1'),
+                    (id: 'lora2', label: 'Adapter 2'),
+                  ],
                   drafters: const [(id: 'd1', label: 'Draft 1', bytes: 1024)],
                 );
               },
@@ -866,14 +874,34 @@ void main() {
     await tester.tap(find.text('Draft 1').last);
     await tester.pumpAndSettle();
 
+    await tester.ensureVisible(find.text('Adapter 2'));
+    await tester.tap(find.text('Adapter 2'));
+    await tester.pumpAndSettle();
+
     await tester.ensureVisible(find.text('F16 (default)'));
     await tester.tap(find.text('F16 (default)'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Q8_0 (50% KV RAM)').last);
     await tester.pumpAndSettle();
 
+    await tester.ensureVisible(find.text('CPU threads'));
+    await tester.tap(find.text('Auto').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('4 threads').last);
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('Prompt batch size'));
+    await tester.tap(find.text('Auto').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('512').last);
+    await tester.pumpAndSettle();
+
     await tester.ensureVisible(find.text('Flash attention'));
     await tester.tap(find.text('Flash attention'));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('Structured JSON mode'));
+    await tester.tap(find.text('Structured JSON mode'));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('Save'));
@@ -882,6 +910,15 @@ void main() {
     expect(saved!.draftModelId, 'd1');
     expect(saved!.kvCacheType, 'q8_0');
     expect(saved!.flashAttention, false);
+    expect(saved!.threads, 4);
+    expect(saved!.batchSize, 512);
+    expect(saved!.jsonMode, true);
+    expect(saved!.extraLoras, {'lora2': 0.7});
+    final decoded = Profile.decode(saved!.encode());
+    expect(decoded.threads, 4);
+    expect(decoded.batchSize, 512);
+    expect(decoded.jsonMode, true);
+    expect(decoded.extraLoras, {'lora2': 0.7});
   });
 
   test('SpeechService neural STT/TTS, ProprietaryVault errors, and createNativeRuntime', () async {

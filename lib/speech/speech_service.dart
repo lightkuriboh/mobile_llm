@@ -90,6 +90,7 @@ class SpeechService extends ChangeNotifier {
   bool speaking = false;
   bool playingClip = false;
   bool autoSpeak = false;
+  bool handsFreeVoice = false;
   bool installingSpeechModel = false;
   double speechInstallProgress = 0;
   double level = 0;
@@ -166,7 +167,16 @@ class SpeechService extends ChangeNotifier {
 
   void setAutoSpeak(bool enabled) {
     autoSpeak = enabled;
-    if (!enabled) unawaited(stopSpeaking());
+    if (!enabled) {
+      handsFreeVoice = false;
+      unawaited(stopSpeaking());
+    }
+    notifyListeners();
+  }
+
+  void setHandsFreeVoice(bool enabled) {
+    handsFreeVoice = enabled;
+    if (enabled) autoSpeak = true;
     notifyListeners();
   }
 

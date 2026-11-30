@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,7 +13,14 @@ import '../l10n/app_localizations.dart';
 import '../security/proprietary_vault.dart';
 import 'localized_problem.dart';
 
-enum BenchmarkSuite { textThroughput, speculativeAb, loraAb }
+enum BenchmarkSuite {
+  textThroughput,
+  speculativeAb,
+  loraAb,
+  kvQuantAb,
+  threadSweep,
+  jsonAdherence,
+}
 
 class BenchmarkResultRow {
   const BenchmarkResultRow({
@@ -25,6 +33,9 @@ class BenchmarkResultRow {
     this.acceptanceRate,
     this.peakRssMb,
     this.backend,
+    this.thermalStatus,
+    this.batteryTempC,
+    this.validationTag,
   });
 
   final String label;
@@ -36,6 +47,9 @@ class BenchmarkResultRow {
   final double? acceptanceRate;
   final double? peakRssMb;
   final String? backend;
+  final String? thermalStatus;
+  final double? batteryTempC;
+  final String? validationTag;
 
   Map<String, Object?> toJson() => {
     'label': label,
@@ -46,6 +60,9 @@ class BenchmarkResultRow {
     'acceptanceRatePct': acceptanceRate,
     'peakRssMb': peakRssMb,
     'backend': backend,
+    if (thermalStatus != null) 'thermalStatus': thermalStatus,
+    if (batteryTempC != null) 'batteryTempC': batteryTempC,
+    if (validationTag != null) 'validation': validationTag,
     'outputPreview': outputPreview,
   };
 }
@@ -72,6 +89,7 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
   ChatModel? _selectedModel;
   BenchmarkSuite _suite = BenchmarkSuite.textThroughput;
   bool _running = false;
+  bool _cancelled = false;
   String? _status;
   String? _error;
   final List<BenchmarkResultRow> _results = [];
@@ -111,6 +129,7 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
     required String label,
     required List<Exchange> history,
     required String prompt,
+    bool validateJson = false,
   }) async {
     final watch = Stopwatch()..start();
     double? ttftMs;
@@ -132,7 +151,19 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
     final metrics = rt is MeasuredRuntime
         ? (rt as MeasuredRuntime).lastMetrics
         : null;
-    final preview = buffer.toString().trim();
+    final mem = await widget.vault.memoryStats();
+    final raw = buffer.toString().trim();
+    String? validation;
+    if (validateJson) {
+      try {
+        final decoded = jsonDecode(raw);
+        validation = decoded is Map || decoded is List
+            ? 'JSON: VALID'
+            : 'JSON: SCALAR';
+      } catch (_) {
+        validation = 'JSON: INVALID';
+      }
+    }
     return BenchmarkResultRow(
       label: label,
       elapsedMs: watch.elapsedMicroseconds / 1000,
@@ -140,12 +171,18 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
       tokensPerSecond: metrics?.tokensPerSecond,
       cachedPromptTokens: metrics?.cachedPromptTokens,
       acceptanceRate: metrics?.acceptanceRate,
-      peakRssMb: metrics?.peakRssMb,
+      peakRssMb: metrics?.peakRssMb ?? mem?.peakRssMb,
       backend: metrics?.backend ?? profile.backend,
-      outputPreview: preview.length > 96
-          ? '${preview.substring(0, 96)}…'
-          : preview,
+      thermalStatus: metrics?.thermalStatus ?? mem?.thermalStatus,
+      batteryTempC: metrics?.batteryTempC ?? mem?.batteryTempC,
+      validationTag: validation,
+      outputPreview: raw.length > 96 ? '${raw.substring(0, 96)}…' : raw,
     );
+  }
+
+  Future<void> _stop() async {
+    _cancelled = true;
+    await widget.runtime.stop();
   }
 
   Future<void> _run() async {
@@ -153,6 +190,7 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
     if (model == null || _running) return;
     setState(() {
       _running = true;
+      _cancelled = false;
       _error = null;
       _results.clear();
       _status = 'Running ${_suite.name}…';
@@ -161,6 +199,8 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
         'Explain KV caching in transformer decoding in three concise sentences.';
     const followPrompt =
         'Now list two hardware bottlenecks of mobile LLM inference in one short sentence each.';
+    const jsonPrompt =
+        'Return a JSON object with keys "topic", "bottlenecks" (array of 2 short strings), and "quantized" (boolean true) describing mobile LLM inference.';
     try {
       switch (_suite) {
         case BenchmarkSuite.textThroughput:
@@ -267,6 +307,68 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
             );
             if (mounted) setState(() => _results.add(rLora));
           }
+
+        case BenchmarkSuite.kvQuantAb:
+          const base = Profile(temperature: 0, seed: 42, output: 64, window: 2048);
+          for (final (i, kv) in const ['f16', 'q8_0', 'q4_0'].indexed) {
+            if (_cancelled) break;
+            setState(() => _status = 'KV ${i + 1}/3: ${kv.toUpperCase()}…');
+            final row = await _measureTurn(
+              model: model,
+              profile: base.copyWith(kvCacheType: kv),
+              label: 'KV ${kv.toUpperCase()}',
+              history: const [],
+              prompt: benchPrompt,
+            );
+            if (!mounted) return;
+            setState(() => _results.add(row));
+          }
+
+        case BenchmarkSuite.threadSweep:
+          const base = Profile(temperature: 0, seed: 42, output: 64, window: 2048);
+          final maxCores = (_hardware?.cpuCores ?? 0) > 0
+              ? _hardware!.cpuCores
+              : Platform.numberOfProcessors;
+          final threadList = [
+            for (final t in const [1, 2, 4, 6, 8])
+              if (t <= maxCores) t,
+            0,
+          ];
+          for (final (i, t) in threadList.indexed) {
+            if (_cancelled) break;
+            final name = t == 0 ? 'Auto' : '$t threads';
+            setState(
+              () => _status = 'Threads ${i + 1}/${threadList.length}: $name…',
+            );
+            final row = await _measureTurn(
+              model: model,
+              profile: base.copyWith(threads: t),
+              label: 'CPU $name',
+              history: const [],
+              prompt: benchPrompt,
+            );
+            if (!mounted) return;
+            setState(() => _results.add(row));
+          }
+
+        case BenchmarkSuite.jsonAdherence:
+          const base = Profile(
+            temperature: 0,
+            seed: 42,
+            output: 96,
+            window: 2048,
+            jsonMode: true,
+          );
+          setState(() => _status = 'Validating grammar-constrained JSON output…');
+          final row = await _measureTurn(
+            model: model,
+            profile: base,
+            label: 'Structured JSON',
+            history: const [],
+            prompt: jsonPrompt,
+            validateJson: true,
+          );
+          if (mounted) setState(() => _results.add(row));
       }
       if (mounted) setState(() => _status = 'Completed');
     } catch (e) {
@@ -278,6 +380,33 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
     } finally {
       if (mounted) setState(() => _running = false);
     }
+  }
+
+  String _formatMarkdown() {
+    final buf = StringBuffer()
+      ..writeln('### Pocket Chat Benchmark — ${_selectedModel?.label ?? ''} (${_suite.name})')
+      ..writeln()
+      ..writeln('| Case | Backend | Total (ms) | TTFT (ms) | Decode (tok/s) | KV Hit | Acc (%) | Peak RSS (MB) | Thermal | Check |')
+      ..writeln('| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |');
+    for (final r in _results) {
+      final thermal = [
+        if (r.thermalStatus != null) r.thermalStatus!,
+        if (r.batteryTempC != null) '${r.batteryTempC!.toStringAsFixed(1)}°C',
+      ].join(' ');
+      buf.writeln(
+        '| ${r.label} '
+        '| ${(r.backend ?? '-').toUpperCase()} '
+        '| ${r.elapsedMs.toStringAsFixed(0)} '
+        '| ${r.ttftMs?.toStringAsFixed(0) ?? '-'} '
+        '| ${r.tokensPerSecond?.toStringAsFixed(2) ?? '-'} '
+        '| ${r.cachedPromptTokens ?? '-'} '
+        '| ${r.acceptanceRate?.toStringAsFixed(1) ?? '-'} '
+        '| ${r.peakRssMb?.toStringAsFixed(0) ?? '-'} '
+        '| ${thermal.isEmpty ? '-' : thermal} '
+        '| ${r.validationTag ?? '-'} |',
+      );
+    }
+    return buf.toString();
   }
 
   Future<void> _copyJson() async {
@@ -292,8 +421,13 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
               'soc': _hardware!.soc,
               'abis': _hardware!.abis,
               'sdkInt': _hardware!.sdkInt,
+              'cpuCores': _hardware!.cpuCores,
               'vulkanVersion': _hardware!.vulkanVersion,
               'totalRamMb': _hardware!.totalRamMb,
+              if (_hardware!.thermalStatus != null)
+                'thermalStatus': _hardware!.thermalStatus,
+              if (_hardware!.batteryTempC != null)
+                'batteryTempC': _hardware!.batteryTempC,
             },
       'attestation': _attestation?.toJson(),
       'results': [for (final r in _results) r.toJson()],
@@ -301,6 +435,15 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
     await Clipboard.setData(
       ClipboardData(text: const JsonEncoder.withIndent('  ').convert(payload)),
     );
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(AppLocalizations.of(context).copiedReport)),
+      );
+    }
+  }
+
+  Future<void> _copyMarkdown() async {
+    await Clipboard.setData(ClipboardData(text: _formatMarkdown()));
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(AppLocalizations.of(context).copiedReport)),
@@ -324,12 +467,18 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
       appBar: AppBar(
         title: Text(strings.benchmarkLab),
         actions: [
-          if (_results.isNotEmpty)
+          if (_results.isNotEmpty) ...[
+            IconButton(
+              tooltip: strings.exportMarkdown,
+              icon: const Icon(Icons.table_chart_outlined),
+              onPressed: _copyMarkdown,
+            ),
             IconButton(
               tooltip: strings.exportJson,
               icon: const Icon(Icons.copy_all_outlined),
               onPressed: _copyJson,
             ),
+          ],
         ],
       ),
       body: ListView(
@@ -379,6 +528,18 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
                         value: BenchmarkSuite.loraAb,
                         child: Text(strings.loraAbBench),
                       ),
+                      DropdownMenuItem(
+                        value: BenchmarkSuite.kvQuantAb,
+                        child: Text(strings.kvQuantBench),
+                      ),
+                      DropdownMenuItem(
+                        value: BenchmarkSuite.threadSweep,
+                        child: Text(strings.threadSweepBench),
+                      ),
+                      DropdownMenuItem(
+                        value: BenchmarkSuite.jsonAdherence,
+                        child: Text(strings.jsonModeBench),
+                      ),
                     ],
                     onChanged: _running
                         ? null
@@ -400,6 +561,11 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
                           width: 18,
                           height: 18,
                           child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        const SizedBox(width: 8),
+                        TextButton(
+                          onPressed: _stop,
+                          child: Text(strings.stop),
                         ),
                       ],
                     ],
@@ -457,6 +623,10 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
                           'Acc ${r.acceptanceRate!.toStringAsFixed(1)}%',
                         if (r.peakRssMb != null)
                           'RSS ${r.peakRssMb!.toStringAsFixed(0)} MB',
+                        if (r.batteryTempC != null)
+                          '${r.batteryTempC!.toStringAsFixed(1)}°C',
+                        if (r.thermalStatus != null) r.thermalStatus!,
+                        if (r.validationTag != null) r.validationTag!,
                       ].join(' · '),
                     ),
                     if (r.outputPreview.isNotEmpty)
@@ -484,10 +654,17 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
                   const SizedBox(height: 6),
                   if (_hardware case final hw?) ...[
                     Text('Device: ${hw.model} (${hw.soc})'),
-                    Text('Android API ${hw.sdkInt} · ABIs: ${hw.abis.join(', ')}'),
+                    Text(
+                      'Android API ${hw.sdkInt} · Cores: ${hw.cpuCores > 0 ? hw.cpuCores : "?"} · ABIs: ${hw.abis.join(', ')}',
+                    ),
                     Text(
                       'RAM: ${hw.availableRamMb.toStringAsFixed(0)} / ${hw.totalRamMb.toStringAsFixed(0)} MB · Vulkan: ${hw.vulkanVersion}',
                     ),
+                    if (hw.thermalStatus != null || hw.batteryTempC != null)
+                      Text(
+                        'Thermal: ${hw.thermalStatus ?? "UNKNOWN"}'
+                        '${hw.batteryTempC != null ? " (${hw.batteryTempC!.toStringAsFixed(1)}°C)" : ""}',
+                      ),
                   ],
                   if (_attestation case final att?) ...[
                     const Divider(),

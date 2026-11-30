@@ -424,6 +424,9 @@ class _HomeState extends State<_Home> {
           if (text.trim().isEmpty) return;
           draft.text = base.isEmpty ? text.trim() : '$base ${text.trim()}';
           draft.selection = TextSelection.collapsed(offset: draft.text.length);
+          if (isFinal && speech.handsFreeVoice && !busy && !working) {
+            unawaited(send());
+          }
         },
       );
     }
@@ -662,6 +665,22 @@ class _HomeState extends State<_Home> {
                   ),
                 ),
               ),
+            if (model.format == ModelFormat.gguf)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: FilterChip(
+                  avatar: const Icon(Icons.data_object, size: 16),
+                  label: const Text('JSON'),
+                  selected: activeProfile.jsonMode,
+                  onSelected: locked
+                      ? null
+                      : (v) => guard(
+                          () => _updateActiveProfile(
+                            activeProfile.copyWith(jsonMode: v),
+                          ),
+                        ),
+                ),
+              ),
             FilterChip(
               avatar: Icon(
                 speech.autoSpeak
@@ -693,6 +712,7 @@ class _HomeState extends State<_Home> {
       if (m.acceptanceRate != null)
         'Acc ${m.acceptanceRate!.toStringAsFixed(0)}%',
       if (m.peakRssMb != null) '${m.peakRssMb!.toStringAsFixed(0)} MB',
+      if (m.batteryTempC != null) '${m.batteryTempC!.toStringAsFixed(1)}°C',
     ];
     if (parts.isEmpty) return null;
     return Padding(

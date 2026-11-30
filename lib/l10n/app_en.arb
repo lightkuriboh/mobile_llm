@@ -246,5 +246,14 @@
   "installNeuralStt": "Install Moonshine STT",
   "installNeuralTts": "Install Matcha TTS",
   "speechRate": "Speech rate",
-  "enableThinking": "Reasoning / thinking mode"
+  "enableThinking": "Reasoning / thinking mode",
+  "cpuThreads": "CPU threads",
+  "batchSize": "Prompt batch size",
+  "jsonOutputMode": "Structured JSON mode",
+  "stackedLoras": "Stacked extra LoRAs",
+  "handsFreeVoice": "Hands-free voice (auto-send)",
+  "kvQuantBench": "KV cache precision A/B (F16/Q8/Q4)",
+  "threadSweepBench": "CPU thread scaling sweep",
+  "jsonModeBench": "Structured JSON adherence",
+  "exportMarkdown": "Copy Markdown table"
 }

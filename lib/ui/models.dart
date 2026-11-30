@@ -634,6 +634,12 @@ class _ModelsViewState extends State<ModelsView> {
                 value: speech.autoSpeak,
                 onChanged: speech.setAutoSpeak,
               ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(strings.handsFreeVoice),
+                value: speech.handsFreeVoice,
+                onChanged: speech.setHandsFreeVoice,
+              ),
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 title: Text(

@@ -46,8 +46,12 @@ class BenchFakeRuntime implements ChatRuntime, MeasuredRuntime {
       acceptedDraftTokens: fast ? 16 : null,
       loraId: profile.loraId,
       peakRssMb: 312.5,
+      thermalStatus: 'NONE',
+      batteryTempC: 31.5,
     );
-    yield 'Benchmark reply #$calls';
+    yield profile.jsonMode
+        ? '{"topic":"mobile llm","bottlenecks":["ram","thermal"],"quantized":true}'
+        : 'Benchmark reply #$calls';
   }
 
   @override
@@ -264,6 +268,10 @@ void main() {
   testWidgets('BenchmarkLabView runs throughput and speculative A/B suites', (
     tester,
   ) async {
+    tester.view.physicalSize = const Size(800, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     final root = Directory.systemTemp.createTempSync('bench-ui-test');
     addTearDown(() => root.deleteSync(recursive: true));
     final files = ArtifactStore(root);
@@ -279,10 +287,23 @@ void main() {
           'soc': 'x86_64',
           'abis': ['arm64-v8a'],
           'sdkInt': 37,
+          'cpuCores': 4,
           'totalRamMb': 4096.0,
           'availableRamMb': 2048.0,
           'vulkanVersion': '1.3.0',
           'isEmulator': true,
+          'thermalStatus': 'NONE',
+          'batteryTempC': 31.0,
+        };
+      }
+      if (call.method == 'memoryStats') {
+        return {
+          'rssMb': 200.0,
+          'peakRssMb': 312.5,
+          'availableRamMb': 2048.0,
+          'totalRamMb': 4096.0,
+          'thermalStatus': 'NONE',
+          'batteryTempC': 31.5,
         };
       }
       if (call.method == 'attest') {
@@ -352,12 +373,53 @@ void main() {
       () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
     );
 
-    // Export JSON via AppBar button.
+    // Export JSON and Markdown table via AppBar buttons.
     await tester.tap(find.byTooltip('Export JSON'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.text('Copied report to clipboard.'), findsOneWidget);
     expect(copiedText, contains('"speculativeAb"'));
+
+    await tester.tap(find.byTooltip('Copy Markdown table'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(copiedText, contains('| Case | Backend |'));
+
+    // Run KV Cache Quantization A/B suite.
+    await tester.tap(find.text('Speculative / MTP A/B'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('KV cache precision A/B (F16/Q8/Q4)').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Run benchmark'));
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+    await tester.pumpAndSettle();
+    expect(find.text('KV F16'), findsOneWidget);
+    expect(find.text('KV Q8_0'), findsOneWidget);
+    expect(find.text('KV Q4_0'), findsOneWidget);
+
+    // Run CPU Thread Scaling Sweep suite.
+    await tester.tap(find.text('KV cache precision A/B (F16/Q8/Q4)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('CPU thread scaling sweep').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Run benchmark'));
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+    await tester.pumpAndSettle();
+    expect(find.text('CPU 2 threads'), findsOneWidget);
+    expect(find.text('CPU Auto'), findsOneWidget);
+
+    // Run Structured JSON Adherence suite.
+    await tester.tap(find.text('CPU thread scaling sweep'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Structured JSON adherence').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Run benchmark'));
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('JSON: VALID'), findsOneWidget);
   });
 
   testWidgets('InferenceStatsView exports JSON and CSV reports', (
