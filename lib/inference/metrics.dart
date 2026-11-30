@@ -4,15 +4,60 @@ class RuntimeMetrics {
   const RuntimeMetrics({
     this.backend,
     this.inputTokens,
+    this.cachedPromptTokens,
     this.outputTokens,
     this.prefillMs,
     this.engineTtftMs,
     this.tokensPerSecond,
+    this.speculativeMode,
+    this.draftTokens,
+    this.acceptedDraftTokens,
+    this.loraId,
+    this.peakRssMb,
   });
 
   final String? backend;
-  final int? inputTokens, outputTokens;
+  final int? inputTokens, cachedPromptTokens, outputTokens;
   final double? prefillMs, engineTtftMs, tokensPerSecond;
+  final String? speculativeMode;
+  final int? draftTokens, acceptedDraftTokens;
+  final String? loraId;
+  final double? peakRssMb;
+
+  double? get acceptanceRate {
+    final drafted = draftTokens;
+    final accepted = acceptedDraftTokens;
+    if (drafted == null || accepted == null || drafted <= 0) return null;
+    return (accepted / drafted) * 100;
+  }
+
+  RuntimeMetrics copyWith({
+    String? backend,
+    int? inputTokens,
+    int? cachedPromptTokens,
+    int? outputTokens,
+    double? prefillMs,
+    double? engineTtftMs,
+    double? tokensPerSecond,
+    String? speculativeMode,
+    int? draftTokens,
+    int? acceptedDraftTokens,
+    String? loraId,
+    double? peakRssMb,
+  }) => RuntimeMetrics(
+    backend: backend ?? this.backend,
+    inputTokens: inputTokens ?? this.inputTokens,
+    cachedPromptTokens: cachedPromptTokens ?? this.cachedPromptTokens,
+    outputTokens: outputTokens ?? this.outputTokens,
+    prefillMs: prefillMs ?? this.prefillMs,
+    engineTtftMs: engineTtftMs ?? this.engineTtftMs,
+    tokensPerSecond: tokensPerSecond ?? this.tokensPerSecond,
+    speculativeMode: speculativeMode ?? this.speculativeMode,
+    draftTokens: draftTokens ?? this.draftTokens,
+    acceptedDraftTokens: acceptedDraftTokens ?? this.acceptedDraftTokens,
+    loraId: loraId ?? this.loraId,
+    peakRssMb: peakRssMb ?? this.peakRssMb,
+  );
 }
 
 abstract interface class MeasuredRuntime {
@@ -29,6 +74,8 @@ class InferenceRun {
     required this.elapsedMs,
     this.ttftMs,
     this.mtpRequested,
+    this.speculativeMode,
+    this.loraId,
     this.metrics = const RuntimeMetrics(),
   });
 
@@ -37,7 +84,74 @@ class InferenceRun {
   final double elapsedMs;
   final double? ttftMs;
   final bool? mtpRequested;
+  final String? speculativeMode;
+  final String? loraId;
   final RuntimeMetrics metrics;
+
+  Map<String, Object?> toJson() => {
+    'model': model,
+    'engine': engine,
+    'preferredBackend': preferredBackend,
+    'backend': metrics.backend,
+    'startedAt': startedAt.toIso8601String(),
+    'status': status,
+    'elapsedMs': elapsedMs,
+    'ttftMs': ttftMs,
+    'engineTtftMs': metrics.engineTtftMs,
+    'prefillMs': metrics.prefillMs,
+    'tokensPerSecond': metrics.tokensPerSecond,
+    'inputTokens': metrics.inputTokens,
+    'cachedPromptTokens': metrics.cachedPromptTokens,
+    'outputTokens': metrics.outputTokens,
+    'mtpRequested': mtpRequested,
+    'speculativeMode': speculativeMode ?? metrics.speculativeMode,
+    'draftTokens': metrics.draftTokens,
+    'acceptedDraftTokens': metrics.acceptedDraftTokens,
+    'acceptanceRatePct': metrics.acceptanceRate,
+    'loraId': loraId ?? metrics.loraId,
+    'peakRssMb': metrics.peakRssMb,
+  };
+
+  static const csvHeader =
+      'started_at,model,engine,preferred_backend,backend,status,elapsed_ms,'
+      'ttft_ms,engine_ttft_ms,prefill_ms,tokens_per_second,input_tokens,'
+      'cached_prompt_tokens,output_tokens,mtp_requested,speculative_mode,'
+      'draft_tokens,accepted_draft_tokens,acceptance_rate_pct,lora_id,peak_rss_mb';
+
+  String toCsvRow() {
+    String cell(Object? value) {
+      if (value == null) return '';
+      final text = value.toString();
+      if (text.contains(',') || text.contains('"') || text.contains('\n')) {
+        return '"${text.replaceAll('"', '""')}"';
+      }
+      return text;
+    }
+
+    return [
+      startedAt.toIso8601String(),
+      model,
+      engine,
+      preferredBackend,
+      metrics.backend,
+      status,
+      elapsedMs.toStringAsFixed(2),
+      ttftMs?.toStringAsFixed(2),
+      metrics.engineTtftMs?.toStringAsFixed(2),
+      metrics.prefillMs?.toStringAsFixed(2),
+      metrics.tokensPerSecond?.toStringAsFixed(2),
+      metrics.inputTokens,
+      metrics.cachedPromptTokens,
+      metrics.outputTokens,
+      mtpRequested,
+      speculativeMode ?? metrics.speculativeMode,
+      metrics.draftTokens,
+      metrics.acceptedDraftTokens,
+      metrics.acceptanceRate?.toStringAsFixed(1),
+      loraId ?? metrics.loraId,
+      metrics.peakRssMb?.toStringAsFixed(1),
+    ].map(cell).join(',');
+  }
 }
 
 enum InferenceMeasure {
@@ -47,7 +161,10 @@ enum InferenceMeasure {
   prefill,
   tokensPerSecond,
   input,
-  output;
+  cachedPrompt,
+  output,
+  acceptanceRate,
+  peakRss;
 
   num? read(InferenceRun run) => switch (this) {
     elapsed => run.elapsedMs,
@@ -56,7 +173,10 @@ enum InferenceMeasure {
     prefill => run.metrics.prefillMs,
     tokensPerSecond => run.metrics.tokensPerSecond,
     input => run.metrics.inputTokens,
+    cachedPrompt => run.metrics.cachedPromptTokens,
     output => run.metrics.outputTokens,
+    acceptanceRate => run.metrics.acceptanceRate,
+    peakRss => run.metrics.peakRssMb,
   };
 }
 
@@ -112,11 +232,21 @@ enum MtpFilter {
   enabled,
   disabled;
 
-  bool includes(InferenceRun run) => switch (this) {
-    all => true,
-    enabled => run.mtpRequested == true,
-    disabled => run.mtpRequested == false,
-  };
+  bool includes(InferenceRun run) {
+    final active =
+        run.mtpRequested ??
+        switch (run.speculativeMode ?? run.metrics.speculativeMode) {
+          null || '' || 'off' => null,
+          _ => true,
+        };
+    return switch (this) {
+      all => true,
+      enabled => active == true,
+      disabled => run.mtpRequested == false ||
+          (run.mtpRequested == null &&
+              (run.speculativeMode ?? run.metrics.speculativeMode) == 'off'),
+    };
+  }
 }
 
 enum StatsGroup {

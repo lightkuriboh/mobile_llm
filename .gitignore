@@ -51,6 +51,9 @@ app.*.map.json
 *.gguf
 *.litertlm
 *.pte
+*.pmllm
+*.onnx
+*.tflite
 *.apk
 
 # Generated from lib/l10n/*.arb by Flutter.

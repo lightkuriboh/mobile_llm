@@ -18,12 +18,38 @@ class Artifact {
       (alternateImport?.bytes == size && alternateImport?.sha == digest);
 }
 
-enum ModelFamily { gemma4, qwen3, qwen35 }
+enum ModelFamily {
+  gemma4,
+  gemma3,
+  qwen3,
+  qwen35,
+  llama3,
+  smollm,
+  phi,
+  general;
+
+  static ModelFamily fromArchitecture(String? arch) {
+    final normalized = (arch ?? '').toLowerCase();
+    if (normalized.contains('gemma4')) return gemma4;
+    if (normalized.contains('gemma3') || normalized.contains('gemma')) {
+      return gemma3;
+    }
+    if (normalized.contains('qwen35') || normalized.contains('qwen3_5')) {
+      return qwen35;
+    }
+    if (normalized.contains('qwen')) return qwen3;
+    if (normalized.contains('smol')) return smollm;
+    if (normalized.contains('phi')) return phi;
+    if (normalized.contains('llama')) return llama3;
+    return general;
+  }
+}
 
 enum InferenceEngine {
   llamaCpp('llama.cpp'),
   liteRtLm('LiteRT-LM'),
-  execuTorch('ExecuTorch');
+  execuTorch('ExecuTorch'),
+  onnx('ONNX GenAI');
 
   const InferenceEngine(this.label);
   final String label;
@@ -32,7 +58,8 @@ enum InferenceEngine {
 enum ModelFormat {
   gguf(InferenceEngine.llamaCpp),
   liteRtLm(InferenceEngine.liteRtLm),
-  pte(InferenceEngine.execuTorch);
+  pte(InferenceEngine.execuTorch),
+  onnx(InferenceEngine.onnx);
 
   const ModelFormat(this.engine);
   final InferenceEngine engine;
@@ -45,12 +72,27 @@ class ChatModel {
   final Artifact weights;
   final Artifact? projector, tokenizer;
   InferenceEngine get engine => format.engine;
-  final bool embeddedVision, supportsMtp;
+  final bool embeddedVision, embeddedAudio, hasAudioProjector, supportsMtp;
+  final bool isCustom, isProprietary;
+  final String? edition;
+  final String? huggingFaceRepo;
+  final String? proprietaryPolicy;
 
-  bool get supportsLora => format == ModelFormat.gguf;
+  bool get supportsLora =>
+      format == ModelFormat.gguf || format == ModelFormat.liteRtLm;
+
+  bool get supportsSpeculative => supportsMtp || format == ModelFormat.gguf;
+
+  bool get supportsExternalDrafter => format == ModelFormat.gguf;
+
+  bool get supportsNpu => format == ModelFormat.liteRtLm;
+
+  bool get supportsGpu =>
+      format == ModelFormat.gguf ||
+      format == ModelFormat.liteRtLm ||
+      format == ModelFormat.onnx;
 
   bool? mtpRequest(bool requested) => supportsMtp ? requested : null;
-  final String? edition;
 
   const ChatModel(
     this.id,
@@ -61,9 +103,85 @@ class ChatModel {
     this.projector,
     this.tokenizer,
     this.embeddedVision = false,
+    this.embeddedAudio = false,
+    this.hasAudioProjector = false,
     this.supportsMtp = false,
+    this.isCustom = false,
+    this.isProprietary = false,
     this.edition,
+    this.huggingFaceRepo,
+    this.proprietaryPolicy,
   });
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'label': label,
+    'family': family.name,
+    'format': format.name,
+    'weightsName': weights.name,
+    'weightsSha': weights.sha,
+    'weightsBytes': weights.bytes,
+    if (projector != null) ...{
+      'projectorName': projector!.name,
+      'projectorSha': projector!.sha,
+      'projectorBytes': projector!.bytes,
+    },
+    if (tokenizer != null) ...{
+      'tokenizerName': tokenizer!.name,
+      'tokenizerSha': tokenizer!.sha,
+      'tokenizerBytes': tokenizer!.bytes,
+    },
+    'embeddedVision': embeddedVision,
+    'embeddedAudio': embeddedAudio,
+    'hasAudioProjector': hasAudioProjector,
+    'supportsMtp': supportsMtp,
+    'isCustom': isCustom,
+    'isProprietary': isProprietary,
+    if (edition != null) 'edition': edition,
+    if (huggingFaceRepo != null) 'huggingFaceRepo': huggingFaceRepo,
+    if (proprietaryPolicy != null) 'proprietaryPolicy': proprietaryPolicy,
+  };
+
+  factory ChatModel.fromJson(Map<String, dynamic> json) {
+    final projectorName = json['projectorName'] as String?;
+    final tokenizerName = json['tokenizerName'] as String?;
+    return ChatModel(
+      json['id'] as String,
+      json['label'] as String,
+      Artifact(
+        json['weightsName'] as String,
+        (json['weightsSha'] as String?) ?? '',
+        (json['weightsBytes'] as num?)?.toInt() ?? 0,
+      ),
+      family:
+          ModelFamily.values.asNameMap()[json['family']] ?? ModelFamily.general,
+      format:
+          ModelFormat.values.asNameMap()[json['format']] ?? ModelFormat.gguf,
+      projector: projectorName == null
+          ? null
+          : Artifact(
+              projectorName,
+              (json['projectorSha'] as String?) ?? '',
+              (json['projectorBytes'] as num?)?.toInt() ?? 0,
+            ),
+      tokenizer: tokenizerName == null
+          ? null
+          : Artifact(
+              tokenizerName,
+              (json['tokenizerSha'] as String?) ?? '',
+              (json['tokenizerBytes'] as num?)?.toInt() ?? 0,
+            ),
+      embeddedVision: json['embeddedVision'] == true,
+      embeddedAudio: json['embeddedAudio'] == true,
+      hasAudioProjector: json['hasAudioProjector'] == true,
+      supportsMtp: json['supportsMtp'] == true,
+      isCustom: json['isCustom'] == true,
+      isProprietary: json['isProprietary'] == true,
+      edition: json['edition'] as String?,
+      huggingFaceRepo: json['huggingFaceRepo'] as String?,
+      proprietaryPolicy: json['proprietaryPolicy'] as String?,
+    );
+  }
 }
 
 const e2bQ2 = Artifact(
@@ -181,6 +299,26 @@ const qwen3ExecuTorch = ChatModel(
   ),
 );
 
+const qwen25Onnx = ChatModel(
+  'qwen25_05b_onnx',
+  'Qwen2.5 0.5B · ONNX INT4',
+  Artifact('onnx/qwen25_05b_onnx/genai_config.json', '', 390000000),
+  family: ModelFamily.qwen3,
+  format: ModelFormat.onnx,
+  edition: 'ORT-GenAI CPU',
+  huggingFaceRepo: 'onnx-community/Qwen2.5-0.5B-Instruct-ONNX-GQA',
+);
+
+const phi4MiniOnnx = ChatModel(
+  'phi4_mini_onnx',
+  'Phi-4 Mini · ONNX INT4',
+  Artifact('onnx/phi4_mini_onnx/genai_config.json', '', 2500000000),
+  family: ModelFamily.phi,
+  format: ModelFormat.onnx,
+  edition: 'Microsoft ORT-GenAI',
+  huggingFaceRepo: 'microsoft/Phi-4-mini-instruct-onnx',
+);
+
 const catalog = [
   ChatModel(
     'e2bQ2',
@@ -189,6 +327,7 @@ const catalog = [
     family: ModelFamily.gemma4,
     format: ModelFormat.gguf,
     projector: e2bVision,
+    hasAudioProjector: true,
     edition: 'HauhauCS Aggressive',
   ),
   ChatModel(
@@ -198,6 +337,7 @@ const catalog = [
     family: ModelFamily.gemma4,
     format: ModelFormat.gguf,
     projector: e2bVision,
+    hasAudioProjector: true,
     edition: 'HauhauCS Aggressive',
   ),
   ChatModel(
@@ -207,6 +347,7 @@ const catalog = [
     family: ModelFamily.gemma4,
     format: ModelFormat.liteRtLm,
     embeddedVision: true,
+    embeddedAudio: true,
     supportsMtp: true,
   ),
   ChatModel(
@@ -216,6 +357,7 @@ const catalog = [
     family: ModelFamily.gemma4,
     format: ModelFormat.gguf,
     projector: e4bVision,
+    hasAudioProjector: true,
     edition: 'HauhauCS Aggressive',
   ),
   ChatModel(
@@ -225,6 +367,7 @@ const catalog = [
     family: ModelFamily.gemma4,
     format: ModelFormat.gguf,
     projector: e4bVision,
+    hasAudioProjector: true,
     edition: 'HauhauCS Aggressive',
   ),
   ChatModel(
@@ -234,9 +377,12 @@ const catalog = [
     family: ModelFamily.gemma4,
     format: ModelFormat.liteRtLm,
     embeddedVision: true,
+    embeddedAudio: true,
     supportsMtp: true,
   ),
   qwen35,
   qwen3,
   qwen3ExecuTorch,
+  qwen25Onnx,
+  phi4MiniOnnx,
 ];

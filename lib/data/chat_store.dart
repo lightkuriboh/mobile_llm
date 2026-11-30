@@ -4,6 +4,7 @@ import 'package:characters/characters.dart';
 import 'package:drift/drift.dart';
 
 import '../inference/metrics.dart';
+import 'catalog.dart';
 
 class Profile {
   final String prompt, backend;
@@ -11,9 +12,19 @@ class Profile {
   final int topK, window, output;
   final int? seed;
   final bool speculativeDecoding;
+  final String speculativeMode;
+  final String? draftModelId;
+  final int draftMax;
   final String? loraId;
+  final double loraScale;
+  final String kvCacheType;
+  final bool flashAttention;
+  final double dryMultiplier;
+  final bool enableThinking;
+
   const Profile({
-    this.prompt = 'Answer clearly. Reply in the language the user uses unless asked otherwise. Describe what you can see in attached images.',
+    this.prompt =
+        'Answer clearly. Reply in the language the user uses unless asked otherwise. Describe what you can see in attached images.',
     this.temperature = 1,
     this.topP = .95,
     this.topK = 64,
@@ -22,8 +33,67 @@ class Profile {
     this.backend = 'cpu',
     this.seed,
     this.speculativeDecoding = false,
+    this.speculativeMode = 'off',
+    this.draftModelId,
+    this.draftMax = 5,
     this.loraId,
+    this.loraScale = 1.0,
+    this.kvCacheType = 'f16',
+    this.flashAttention = true,
+    this.dryMultiplier = 0.0,
+    this.enableThinking = false,
   });
+
+  String get effectiveSpeculativeMode =>
+      speculativeMode != 'off'
+          ? speculativeMode
+          : (speculativeDecoding ? 'on' : 'off');
+
+  bool get isSpeculativeActive => effectiveSpeculativeMode != 'off';
+
+  Profile copyWith({
+    String? prompt,
+    String? backend,
+    double? temperature,
+    double? topP,
+    int? topK,
+    int? window,
+    int? output,
+    int? seed,
+    bool clearSeed = false,
+    bool? speculativeDecoding,
+    String? speculativeMode,
+    String? draftModelId,
+    bool clearDraftModel = false,
+    int? draftMax,
+    String? loraId,
+    bool clearLora = false,
+    double? loraScale,
+    String? kvCacheType,
+    bool? flashAttention,
+    double? dryMultiplier,
+    bool? enableThinking,
+  }) => Profile(
+    prompt: prompt ?? this.prompt,
+    backend: backend ?? this.backend,
+    temperature: temperature ?? this.temperature,
+    topP: topP ?? this.topP,
+    topK: topK ?? this.topK,
+    window: window ?? this.window,
+    output: output ?? this.output,
+    seed: clearSeed ? null : (seed ?? this.seed),
+    speculativeDecoding: speculativeDecoding ?? this.speculativeDecoding,
+    speculativeMode: speculativeMode ?? this.speculativeMode,
+    draftModelId: clearDraftModel ? null : (draftModelId ?? this.draftModelId),
+    draftMax: draftMax ?? this.draftMax,
+    loraId: clearLora ? null : (loraId ?? this.loraId),
+    loraScale: loraScale ?? this.loraScale,
+    kvCacheType: kvCacheType ?? this.kvCacheType,
+    flashAttention: flashAttention ?? this.flashAttention,
+    dryMultiplier: dryMultiplier ?? this.dryMultiplier,
+    enableThinking: enableThinking ?? this.enableThinking,
+  );
+
   String encode() => jsonEncode({
     'prompt': prompt,
     'temperature': temperature,
@@ -33,22 +103,43 @@ class Profile {
     'output': output,
     'backend': backend,
     'seed': seed,
-    'speculativeDecoding': speculativeDecoding,
+    'speculativeDecoding': isSpeculativeActive,
+    if (effectiveSpeculativeMode != 'off')
+      'speculativeMode': effectiveSpeculativeMode,
+    if (draftModelId != null) 'draftModelId': draftModelId,
+    if (draftMax != 5) 'draftMax': draftMax,
     if (loraId != null) 'loraId': loraId,
+    if (loraScale != 1.0) 'loraScale': loraScale,
+    if (kvCacheType != 'f16') 'kvCacheType': kvCacheType,
+    if (!flashAttention) 'flashAttention': flashAttention,
+    if (dryMultiplier != 0.0) 'dryMultiplier': dryMultiplier,
+    if (enableThinking) 'enableThinking': true,
   });
+
   factory Profile.decode(String raw) {
-    final m = jsonDecode(raw);
+    final m = jsonDecode(raw) as Map<String, dynamic>;
+    final legacySpec = m['speculativeDecoding'] == true;
+    final mode =
+        (m['speculativeMode'] as String?) ?? (legacySpec ? 'on' : 'off');
     return Profile(
-      prompt: m['prompt'],
+      prompt: m['prompt'] as String,
       temperature: (m['temperature'] as num).toDouble(),
       topP: (m['topP'] as num).toDouble(),
-      topK: m['topK'],
-      window: m['window'],
-      output: m['output'],
-      backend: m['backend'],
-      seed: m['seed'],
-      speculativeDecoding: m['speculativeDecoding'] == true,
+      topK: (m['topK'] as num).toInt(),
+      window: (m['window'] as num).toInt(),
+      output: (m['output'] as num).toInt(),
+      backend: m['backend'] as String,
+      seed: (m['seed'] as num?)?.toInt(),
+      speculativeDecoding: legacySpec || mode != 'off',
+      speculativeMode: mode,
+      draftModelId: m['draftModelId'] as String?,
+      draftMax: (m['draftMax'] as num?)?.toInt() ?? 5,
       loraId: m['loraId'] as String?,
+      loraScale: (m['loraScale'] as num?)?.toDouble() ?? 1.0,
+      kvCacheType: (m['kvCacheType'] as String?) ?? 'f16',
+      flashAttention: m['flashAttention'] != false,
+      dryMultiplier: (m['dryMultiplier'] as num?)?.toDouble() ?? 0.0,
+      enableThinking: m['enableThinking'] == true,
     );
   }
 }
@@ -58,21 +149,21 @@ class ChatStore extends GeneratedDatabase {
 
   final String? mediaDirectory;
 
-  String? _storedImage(String? image) {
+  String? _storedMedia(String? path) {
     final directory = mediaDirectory;
-    if (image == null || directory == null) return image;
+    if (path == null || directory == null) return path;
     // Existing rows may contain an absolute path from an earlier app version.
-    return image.split('/').last;
+    return path.split('/').last;
   }
 
-  String? _imagePath(String? image) {
+  String? _mediaPath(String? path) {
     final directory = mediaDirectory;
-    if (image == null || directory == null) return image;
-    return '$directory/${image.split('/').last}';
+    if (path == null || directory == null) return path;
+    return '$directory/${path.split('/').last}';
   }
 
   @override
-  int get schemaVersion => 3;
+  int get schemaVersion => 4;
   @override
   Iterable<TableInfo<Table, Object?>> get allTables => const [];
   @override
@@ -85,22 +176,52 @@ class ChatStore extends GeneratedDatabase {
         'CREATE TABLE chats(id INTEGER PRIMARY KEY, title TEXT NOT NULL, model TEXT NOT NULL, settings TEXT NOT NULL, updated INTEGER NOT NULL)',
       );
       await customStatement(
-        'CREATE TABLE turns(id INTEGER PRIMARY KEY, chat INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE, question TEXT NOT NULL, image TEXT)',
+        'CREATE TABLE turns(id INTEGER PRIMARY KEY, chat INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE, question TEXT NOT NULL, image TEXT, audio TEXT)',
       );
       await customStatement(
-        'CREATE TABLE attempts(id INTEGER PRIMARY KEY, turn INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE, answer TEXT NOT NULL DEFAULT \'\', status TEXT NOT NULL, settings TEXT NOT NULL, error TEXT)',
+        'CREATE TABLE attempts(id INTEGER PRIMARY KEY, turn INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE, answer TEXT NOT NULL DEFAULT \'\', status TEXT NOT NULL, settings TEXT NOT NULL, error TEXT, error_detail TEXT)',
       );
       await customStatement('CREATE INDEX chat_turns ON turns(chat,id)');
       await customStatement('CREATE INDEX turn_attempts ON attempts(turn,id)');
       await _createInferenceRuns();
+      await _createCustomModels();
     },
     onUpgrade: (_, from, to) async {
       if (from < 2) {
         await _createInferenceRuns();
       } else if (from < 3) {
-        await customStatement(
-          'ALTER TABLE inference_runs ADD COLUMN mtp_requested INTEGER',
+        await _addColumnIfMissing(
+          'inference_runs',
+          'mtp_requested',
+          'INTEGER',
         );
+      }
+      if (from < 4) {
+        await _addColumnIfMissing('turns', 'audio', 'TEXT');
+        await _addColumnIfMissing('attempts', 'error_detail', 'TEXT');
+        await _addColumnIfMissing(
+          'inference_runs',
+          'speculative_mode',
+          'TEXT',
+        );
+        await _addColumnIfMissing(
+          'inference_runs',
+          'draft_tokens',
+          'INTEGER',
+        );
+        await _addColumnIfMissing(
+          'inference_runs',
+          'accepted_draft_tokens',
+          'INTEGER',
+        );
+        await _addColumnIfMissing('inference_runs', 'lora_id', 'TEXT');
+        await _addColumnIfMissing(
+          'inference_runs',
+          'cached_prompt_tokens',
+          'INTEGER',
+        );
+        await _addColumnIfMissing('inference_runs', 'peak_rss_mb', 'REAL');
+        await _createCustomModels();
       }
     },
     beforeOpen: (_) async {
@@ -110,27 +231,78 @@ class ChatStore extends GeneratedDatabase {
       );
     },
   );
+
+  Future<void> _addColumnIfMissing(
+    String table,
+    String column,
+    String definition,
+  ) async {
+    final cols = await customSelect('PRAGMA table_info($table)').get();
+    if (cols.any((row) => row.read<String>('name') == column)) return;
+    await customStatement('ALTER TABLE $table ADD COLUMN $column $definition');
+  }
+
   Future<void> _createInferenceRuns() => customStatement(
     'CREATE TABLE inference_runs('
     'attempt INTEGER PRIMARY KEY REFERENCES attempts(id) ON DELETE CASCADE, '
     'started INTEGER NOT NULL, model TEXT NOT NULL, engine TEXT NOT NULL, '
     'preferred_backend TEXT NOT NULL, backend TEXT, elapsed_ms REAL NOT NULL, '
     'ttft_ms REAL, native_ttft_ms REAL, prefill_ms REAL, tokens_per_second REAL, '
-    'input_tokens INTEGER, output_tokens INTEGER, mtp_requested INTEGER)',
+    'input_tokens INTEGER, output_tokens INTEGER, mtp_requested INTEGER, '
+    'speculative_mode TEXT, draft_tokens INTEGER, accepted_draft_tokens INTEGER, '
+    'lora_id TEXT, cached_prompt_tokens INTEGER, peak_rss_mb REAL)',
   );
+
+  Future<void> _createCustomModels() => customStatement(
+    'CREATE TABLE IF NOT EXISTS custom_models('
+    'id TEXT PRIMARY KEY, metadata TEXT NOT NULL, '
+    'proprietary INTEGER NOT NULL DEFAULT 0)',
+  );
+
+  Future<List<ChatModel>> customModels() async {
+    final rows = await customSelect(
+      'SELECT metadata FROM custom_models ORDER BY rowid ASC',
+    ).get();
+    return [
+      for (final row in rows)
+        ChatModel.fromJson(
+          jsonDecode(row.read<String>('metadata')) as Map<String, dynamic>,
+        ),
+    ];
+  }
+
+  Future<void> saveCustomModel(ChatModel model) => customStatement(
+    'INSERT OR REPLACE INTO custom_models(id, metadata, proprietary) VALUES(?,?,?)',
+    [model.id, jsonEncode(model.toJson()), model.isProprietary ? 1 : 0],
+  );
+
+  Future<void> deleteCustomModel(String id) =>
+      customStatement('DELETE FROM custom_models WHERE id=?', [id]);
 
   Future<void> finish(
     int attempt,
     String answer,
     String status, {
     String? error,
+    String? errorDetail,
     InferenceRun? run,
   }) => transaction(() async {
-    final changed = await checkpoint(attempt, answer, status, error);
+    final changed = await checkpoint(
+      attempt,
+      answer,
+      status,
+      error,
+      errorDetail,
+    );
     if (changed == 0 || run == null) return;
     final metrics = run.metrics;
     await customStatement(
-      'INSERT INTO inference_runs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      'INSERT INTO inference_runs('
+      'attempt, started, model, engine, preferred_backend, backend, '
+      'elapsed_ms, ttft_ms, native_ttft_ms, prefill_ms, tokens_per_second, '
+      'input_tokens, output_tokens, mtp_requested, speculative_mode, '
+      'draft_tokens, accepted_draft_tokens, lora_id, cached_prompt_tokens, '
+      'peak_rss_mb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
       [
         attempt,
         run.startedAt.millisecondsSinceEpoch,
@@ -150,6 +322,12 @@ class ChatStore extends GeneratedDatabase {
           false => 0,
           null => null,
         },
+        run.speculativeMode ?? metrics.speculativeMode,
+        metrics.draftTokens,
+        metrics.acceptedDraftTokens,
+        run.loraId ?? metrics.loraId,
+        metrics.cachedPromptTokens,
+        metrics.peakRssMb,
       ],
     );
   });
@@ -174,13 +352,21 @@ class ChatStore extends GeneratedDatabase {
             0 => false,
             _ => null,
           },
+          speculativeMode: row.readNullable('speculative_mode'),
+          loraId: row.readNullable('lora_id'),
           metrics: RuntimeMetrics(
             backend: row.readNullable('backend'),
-            engineTtftMs: row.readNullable('native_ttft_ms'),
-            prefillMs: row.readNullable('prefill_ms'),
-            tokensPerSecond: row.readNullable('tokens_per_second'),
             inputTokens: row.readNullable('input_tokens'),
+            cachedPromptTokens: row.readNullable('cached_prompt_tokens'),
             outputTokens: row.readNullable('output_tokens'),
+            prefillMs: row.readNullable('prefill_ms'),
+            engineTtftMs: row.readNullable('native_ttft_ms'),
+            tokensPerSecond: row.readNullable('tokens_per_second'),
+            speculativeMode: row.readNullable('speculative_mode'),
+            draftTokens: row.readNullable('draft_tokens'),
+            acceptedDraftTokens: row.readNullable('accepted_draft_tokens'),
+            loraId: row.readNullable('lora_id'),
+            peakRssMb: row.readNullable('peak_rss_mb'),
           ),
         ),
     ];
@@ -194,7 +380,8 @@ class ChatStore extends GeneratedDatabase {
   ).getSingle();
   Future<List<QueryRow>> turns(int id) async {
     final rows = await customSelect(
-      'SELECT t.*, a.id AS attempt,a.answer,a.status,a.error FROM turns t JOIN attempts a ON a.turn=t.id WHERE chat=? ORDER BY t.id,a.id',
+      'SELECT t.*, a.id AS attempt,a.answer,a.status,a.error,a.error_detail '
+      'FROM turns t JOIN attempts a ON a.turn=t.id WHERE chat=? ORDER BY t.id,a.id',
       variables: [Variable(id)],
     ).get();
     if (mediaDirectory == null) return rows;
@@ -202,17 +389,19 @@ class ChatStore extends GeneratedDatabase {
       for (final row in rows)
         QueryRow({
           ...row.data,
-          'image': _imagePath(row.readNullable<String>('image')),
+          'image': _mediaPath(row.readNullable<String>('image')),
+          'audio': _mediaPath(row.readNullable<String>('audio')),
         }, this),
     ];
   }
 
   Future<Set<String>> referencedImages() async {
     final rows = await customSelect(
-      'SELECT DISTINCT image FROM turns WHERE image IS NOT NULL',
+      'SELECT image AS path FROM turns WHERE image IS NOT NULL '
+      'UNION SELECT audio AS path FROM turns WHERE audio IS NOT NULL',
     ).get();
     return rows
-        .map((row) => _imagePath(row.read<String>('image')))
+        .map((row) => _mediaPath(row.read<String>('path')))
         .nonNulls
         .toSet();
   }
@@ -243,6 +432,7 @@ class ChatStore extends GeneratedDatabase {
     Profile profile,
     String text,
     String? image, {
+    String? audio,
     int? retryTurn,
   }) => transaction(() async {
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -261,11 +451,12 @@ class ChatStore extends GeneratedDatabase {
     final turn =
         retryTurn ??
         await customInsert(
-          'INSERT INTO turns(chat,question,image) VALUES(?,?,?)',
+          'INSERT INTO turns(chat,question,image,audio) VALUES(?,?,?,?)',
           variables: [
             Variable(id),
             Variable(text),
-            Variable<String>(_storedImage(image)),
+            Variable<String>(_storedMedia(image)),
+            Variable<String>(_storedMedia(audio)),
           ],
         );
     final attempt = await customInsert(
@@ -279,12 +470,14 @@ class ChatStore extends GeneratedDatabase {
     String answer,
     String status, [
     String? error,
+    String? errorDetail,
   ]) => customUpdate(
-    "UPDATE attempts SET answer=?,status=?,error=? WHERE id=? AND status='generating'",
+    "UPDATE attempts SET answer=?,status=?,error=?,error_detail=? WHERE id=? AND status='generating'",
     variables: [
       Variable(answer),
       Variable(status),
       Variable<String>(error),
+      Variable<String>(errorDetail),
       Variable(id),
     ],
   );

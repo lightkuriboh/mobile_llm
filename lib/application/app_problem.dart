@@ -1,4 +1,4 @@
-/// Stable identifiers for errors saved in the transcript or returned by Android.
+/// Stable identifiers for errors saved in the transcript or returned by native platforms.
 enum Problem {
   imageTooLarge,
   imageReadFailed,
@@ -8,6 +8,13 @@ enum Problem {
   invalidWeightFile,
   invalidLoraAdapter,
   loraUnavailable,
+  invalidDrafter,
+  drafterUnavailable,
+  audioUnavailable,
+  micPermissionDenied,
+  speechUnavailable,
+  attestationFailed,
+  proprietaryInvalid,
   importFailed,
   installModelFirst,
   projectorRequired,
@@ -18,9 +25,10 @@ enum Problem {
 }
 
 class AppProblem implements Exception {
-  const AppProblem(this.code);
+  const AppProblem(this.code, [this.detail]);
   final Problem code;
+  final String? detail;
 
   @override
-  String toString() => code.name;
+  String toString() => detail == null ? code.name : '${code.name}: $detail';
 }

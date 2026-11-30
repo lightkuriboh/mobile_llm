@@ -12,12 +12,13 @@ dependencies:
   characters: ^1.4.0
   intl: ^0.20.2
   shared_preferences: ^2.5.0
-  flutter_edge_ai: ^2.6.0
-  flutter_edge_ai_llama: ^0.2.0
-  llamadart: 0.20.8
-  llamadart_llama_cpp_flutter: 0.20.4
-  flutter_edge_ai_litertlm: 1.21.3
-  litertlm_dart: 0.19.1+4
+  flutter_edge_ai: ^2.8.0
+  llamadart: 0.23.1
+  llamadart_llama_cpp_flutter: 0.23.1
+  flutter_edge_ai_litertlm: 1.22.1
+  litertlm_dart: 0.20.0+3
+  flutter_edge_ai_onnx: ^0.10.1
+  flutter_edge_ai_speech: ^0.7.0
   crypto: ^3.0.0
   path_provider: ^2.1.0
   image_picker: ^1.2.0
