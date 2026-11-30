@@ -5,40 +5,108 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show ChangeNotifier, debugPrint;
 import 'package:flutter/services.dart';
+import 'package:flutter_edge_ai/flutter_edge_ai.dart' as edge;
 // The pinned llama.cpp SDK has a bounded GGUF reader but does not export it.
 // ignore: implementation_imports
 import 'package:llamadart/src/core/image/image_model_classifier.dart';
 
 import '../application/app_problem.dart';
+import '../security/proprietary_vault.dart';
 import 'catalog.dart';
 
 typedef LoraAdapter = ({String id, String label});
+typedef DraftModel = ({String id, String label, int bytes});
+
+/// Metadata extracted from a GGUF header during custom sideloading.
+typedef GgufInspection = ({
+  String architecture,
+  String? name,
+  bool isAdapter,
+  bool isProjector,
+  bool hasVision,
+  bool hasAudio,
+});
 
 class ArtifactStore extends ChangeNotifier {
-  ArtifactStore(this.root) {
+  ArtifactStore(this.root, {ProprietaryVaultService? vault})
+    : vault = vault ?? const ProprietaryVaultService() {
     channel.setMethodCallHandler((call) async {
       if (call.method == 'progress' && current != null) {
-        progress = (call.arguments as int) / current!.bytes;
+        final denom = current!.bytes > 0 ? current!.bytes : 1;
+        progress = ((call.arguments as int) / denom).clamp(0.0, 1.0);
         notifyListeners();
       }
     });
   }
+
   final Directory root;
+  final ProprietaryVaultService vault;
   static const channel = MethodChannel('pocket/files');
   Artifact? current;
   bool importingAdapter = false;
-  bool get isBusy => current != null || importingAdapter;
-  static final _adapterId = RegExp(r'^[0-9a-f]{64}$');
+  bool importingDrafter = false;
+  bool importingCustom = false;
+  bool get isBusy =>
+      current != null ||
+      importingAdapter ||
+      importingDrafter ||
+      importingCustom;
+
+  static final _shaId = RegExp(r'^[0-9a-f]{64}$');
   static const _maxAdapterBytes = 512 * 1024 * 1024;
+  static const _maxDrafterBytes = 2 * 1024 * 1024 * 1024;
+  static const _maxCustomModelBytes = 24 * 1024 * 1024 * 1024;
+
   double progress = 0;
   HttpClient? _client;
   ReceivePort? _verification;
   bool get verifying => _verification != null;
   bool _cancelled = false;
-  File file(Artifact a) => File('${root.path}/${a.name}');
+
+  final List<ChatModel> _customModels = [];
+  List<ChatModel> get customModels => List.unmodifiable(_customModels);
+  List<ChatModel> get allModels => [...catalog, ..._customModels];
+
+  void setCustomModels(Iterable<ChatModel> models) {
+    _customModels
+      ..clear()
+      ..addAll(models);
+    notifyListeners();
+  }
+
+  void addCustomModel(ChatModel model) {
+    _customModels.removeWhere((m) => m.id == model.id);
+    _customModels.add(model);
+    notifyListeners();
+  }
+
+  void removeCustomModelEntry(String id) {
+    _customModels.removeWhere((m) => m.id == id);
+    notifyListeners();
+  }
+
+  ChatModel? findModel(String id) {
+    for (final m in allModels) {
+      if (m.id == id) return m;
+    }
+    return null;
+  }
+
+  File file(Artifact a) {
+    if (a.name.startsWith('/')) return File(a.name);
+    return File('${root.path}/${a.name}');
+  }
+
   bool has(Artifact a) => file(a).existsSync();
-  bool ready(ChatModel model) =>
-      has(model.weights) && (model.tokenizer == null || has(model.tokenizer!));
+
+  bool ready(ChatModel model) {
+    if (model.isProprietary) return has(model.weights);
+    if (model.format == ModelFormat.onnx) {
+      return has(model.weights);
+    }
+    return has(model.weights) &&
+        (model.tokenizer == null || has(model.tokenizer!));
+  }
 
   bool vision(ChatModel model) =>
       model.embeddedVision ||
@@ -46,8 +114,19 @@ class ArtifactStore extends ChangeNotifier {
         final projector? => has(projector),
         null => false,
       };
+
+  bool audio(ChatModel model) =>
+      model.embeddedAudio ||
+      (model.hasAudioProjector &&
+          model.projector != null &&
+          has(model.projector!));
+
   File _partial(Artifact a) => File('${file(a).path}.download');
-  int partialBytes(Artifact a) => _partial(a).statSync().size;
+
+  int partialBytes(Artifact a) {
+    final stage = _partial(a);
+    return stage.existsSync() ? stage.lengthSync() : 0;
+  }
 
   void discardPartial(Artifact a) {
     if (isBusy) return;
@@ -95,9 +174,10 @@ class ArtifactStore extends ChangeNotifier {
     progress = 0;
     _cancelled = false;
     notifyListeners();
-    final stage = download ? _partial(a) : File('${file(a).path}.import');
+    final target = file(a);
+    final stage = download ? _partial(a) : File('${target.path}.import');
     try {
-      await root.create(recursive: true);
+      await target.parent.create(recursive: true);
       var offset = download && await stage.exists() ? await stage.length() : 0;
       if (offset > a.bytes) {
         await stage.delete();
@@ -142,7 +222,7 @@ class ArtifactStore extends ChangeNotifier {
         });
         if (!_cancelled) await prepareVerifiedImport(a, stage);
       }
-      if (!_cancelled) await stage.rename(file(a).path);
+      if (!_cancelled) await stage.rename(target.path);
     } on Object catch (error) {
       if (_cancelled) return;
       if (error is AppProblem || error is PlatformException) rethrow;
@@ -159,41 +239,328 @@ class ArtifactStore extends ChangeNotifier {
     }
   }
 
-  Directory _adapterDirectory(ChatModel model) =>
-      Directory('${root.path}/adapters/${model.id}');
-
-  File? adapterFile(ChatModel model, String id) {
-    if (!model.supportsLora || !_adapterId.hasMatch(id)) return null;
-    final file = File('${_adapterDirectory(model).path}/$id.gguf');
-    return file.existsSync() ? file : null;
+  /// Downloads an ONNX Runtime GenAI model directory from Hugging Face using
+  /// `flutter_edge_ai`'s built-in resolver and links it under `models/onnx/`.
+  Future<void> installOnnxFromHuggingFace(ChatModel model) async {
+    final repo = model.huggingFaceRepo;
+    if (isBusy || repo == null) return;
+    current = model.weights;
+    progress = 0;
+    _cancelled = false;
+    notifyListeners();
+    try {
+      await edge.FlutterEdgeAi.installModel(
+            modelType: switch (model.family) {
+              ModelFamily.gemma4 => edge.ModelType.gemma4,
+              ModelFamily.gemma3 => edge.ModelType.gemmaIt,
+              ModelFamily.qwen3 => edge.ModelType.qwen3,
+              ModelFamily.qwen35 => edge.ModelType.qwen35,
+              ModelFamily.phi => edge.ModelType.general,
+              _ => edge.ModelType.general,
+            },
+            fileType: edge.ModelFileType.onnx,
+          )
+          .fromHuggingFace(repo)
+          .withProgress((p) {
+            progress = (p / 100).clamp(0.0, 1.0);
+            notifyListeners();
+          })
+          .install();
+      final manager = edge.FlutterEdgeAiPlugin.instance.modelManager;
+      final active = manager.activeInferenceModel;
+      final paths = active == null
+          ? null
+          : await manager.getModelFilePaths(active);
+      final installedPath = paths?.values.firstOrNull;
+      if (installedPath != null && !_cancelled) {
+        final marker = file(model.weights);
+        await marker.parent.create(recursive: true);
+        final sourceConfig = File(
+          '${File(installedPath).parent.path}/genai_config.json',
+        );
+        if (await sourceConfig.exists()) {
+          await marker.writeAsString(File(installedPath).parent.path);
+        }
+      }
+    } on Object catch (error) {
+      if (_cancelled) return;
+      debugPrint('ONNX download failed: $error');
+      throw AppProblem(Problem.downloadFailed, error.toString());
+    } finally {
+      current = null;
+      notifyListeners();
+    }
   }
 
-  Future<String?> _adapterName(ChatModel model, File file) async {
+  /// Inspects a GGUF v3 file's bounded metadata header.
+  static Future<GgufInspection> inspectGguf(File file) async {
     final input = await file.open();
     try {
       final header = await input.read(16);
-      if (header.length != 16) {
-        throw const FormatException('Truncated GGUF header');
+      if (header.length != 16 ||
+          header[0] != 0x47 ||
+          header[1] != 0x47 ||
+          header[2] != 0x55 ||
+          header[3] != 0x46) {
+        throw const FormatException('Not a valid GGUF file');
       }
       final fields = ByteData.sublistView(header);
       if (fields.getUint32(4, Endian.little) != 3 ||
           fields.getUint64(8, Endian.little) <= 0) {
-        throw const FormatException('Expected GGUF v3 with adapter tensors');
+        throw const FormatException('Expected GGUF v3 with tensors');
       }
       final metadata = await readGgufMetadata((offset, length) async {
         await input.setPosition(offset);
         return input.read(length);
-      }, maxBytes: 1024 * 1024);
-      if (metadata['general.type'] != 'adapter' ||
-          metadata['adapter.type'] != 'lora' ||
-          metadata['general.architecture'] != model.family.name) {
-        throw const FormatException('Incompatible LoRA metadata');
-      }
-      final name = metadata['general.name'];
-      return name is String && name.trim().isNotEmpty ? name.trim() : null;
+      }, maxBytes: 32 * 1024 * 1024);
+      final arch = (metadata['general.architecture'] as String?) ?? 'general';
+      final name = metadata['general.name'] as String?;
+      final type = (metadata['general.type'] as String?) ?? 'model';
+      final isProjector = arch == 'clip' || type == 'mmproj';
+      final hasVision = metadata['clip.has_vision_encoder'] == true;
+      final hasAudio = metadata['clip.has_audio_encoder'] == true;
+      return (
+        architecture: arch,
+        name: name?.trim().isNotEmpty == true ? name!.trim() : null,
+        isAdapter: type == 'adapter' && metadata['adapter.type'] == 'lora',
+        isProjector: isProjector,
+        hasVision: hasVision,
+        hasAudio: hasAudio,
+      );
     } finally {
       await input.close();
     }
+  }
+
+  /// Imports any local standard sideload model (GGUF, LiteRT-LM, ExecuTorch PTE)
+  /// via SAF document picker without requiring a hardcoded catalog SHA-256.
+  Future<ChatModel?> importCustomModel({
+    required ModelFormat format,
+    required String displayName,
+    ModelFamily? familyOverride,
+    bool supportsMtp = false,
+    bool embeddedVision = false,
+    bool embeddedAudio = false,
+  }) async {
+    if (isBusy) return null;
+    final stage = File('${root.path}/custom.import');
+    importingCustom = true;
+    _cancelled = false;
+    notifyListeners();
+    try {
+      final uri = await channel.invokeMethod<String>('pick');
+      if (uri == null || _cancelled) return null;
+      await root.create(recursive: true);
+      if (_cancelled) return null;
+      final id = await channel.invokeMethod<String>('copyAdapter', {
+        'uri': uri,
+        'destination': stage.path,
+        'bytes': _maxCustomModelBytes,
+      });
+      if (_cancelled) return null;
+      if (id == null || !_shaId.hasMatch(id)) {
+        throw const AppProblem(Problem.verificationFailed);
+      }
+      final length = await stage.length();
+      var family = familyOverride ?? ModelFamily.general;
+      var label = displayName.trim();
+      var hasVision = embeddedVision;
+      var hasAudio = embeddedAudio;
+      if (format == ModelFormat.gguf) {
+        final info = await inspectGguf(stage);
+        if (info.isAdapter || info.isProjector) {
+          throw const AppProblem(Problem.invalidWeightFile);
+        }
+        family = familyOverride ?? ModelFamily.fromArchitecture(info.architecture);
+        if (label.isEmpty) label = info.name ?? 'Custom GGUF (${id.substring(0, 8)})';
+      } else {
+        if (label.isEmpty) {
+          label = 'Custom ${format.engine.label} (${id.substring(0, 8)})';
+        }
+      }
+      final ext = switch (format) {
+        ModelFormat.gguf => 'gguf',
+        ModelFormat.liteRtLm => 'litertlm',
+        ModelFormat.pte => 'pte',
+        ModelFormat.onnx => 'onnx',
+      };
+      final modelId = 'custom_${id.substring(0, 12)}';
+      final relPath = 'custom/$modelId.$ext';
+      final dest = File('${root.path}/$relPath');
+      await dest.parent.create(recursive: true);
+      if (!_cancelled) await stage.rename(dest.path);
+      final model = ChatModel(
+        modelId,
+        label,
+        Artifact(relPath, id, length),
+        family: family,
+        format: format,
+        embeddedVision: hasVision,
+        embeddedAudio: hasAudio,
+        supportsMtp: supportsMtp,
+        isCustom: true,
+        edition: 'Custom Sideload',
+      );
+      addCustomModel(model);
+      return model;
+    } on Object catch (error) {
+      if (_cancelled) return null;
+      if (error is AppProblem || error is PlatformException) rethrow;
+      if (error is FormatException) {
+        throw AppProblem(Problem.invalidWeightFile, error.message);
+      }
+      debugPrint(error.toString());
+      throw const AppProblem(Problem.importFailed);
+    } finally {
+      try {
+        if (await stage.exists()) await stage.delete();
+      } finally {
+        importingCustom = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Imports a companion multimodal projector (`mmproj`) GGUF for a custom GGUF model.
+  Future<ChatModel?> importCustomProjector(ChatModel model) async {
+    if (isBusy || !model.isCustom || model.format != ModelFormat.gguf) {
+      return null;
+    }
+    final stage = File('${root.path}/projector.import');
+    importingCustom = true;
+    _cancelled = false;
+    notifyListeners();
+    try {
+      final uri = await channel.invokeMethod<String>('pick');
+      if (uri == null || _cancelled) return null;
+      await root.create(recursive: true);
+      final id = await channel.invokeMethod<String>('copyAdapter', {
+        'uri': uri,
+        'destination': stage.path,
+        'bytes': _maxDrafterBytes,
+      });
+      if (_cancelled) return null;
+      if (id == null || !_shaId.hasMatch(id)) {
+        throw const AppProblem(Problem.verificationFailed);
+      }
+      final info = await inspectGguf(stage);
+      if (!info.isProjector) {
+        throw const FormatException('Expected a multimodal projector (mmproj) GGUF file');
+      }
+      final length = await stage.length();
+      final relPath = 'custom/${model.id}_mmproj.gguf';
+      final dest = File('${root.path}/$relPath');
+      await dest.parent.create(recursive: true);
+      await stage.rename(dest.path);
+      final updated = ChatModel(
+        model.id,
+        model.label,
+        model.weights,
+        family: model.family,
+        format: model.format,
+        projector: Artifact(relPath, id, length),
+        tokenizer: model.tokenizer,
+        embeddedVision: model.embeddedVision,
+        embeddedAudio: model.embeddedAudio,
+        hasAudioProjector: info.hasAudio,
+        supportsMtp: model.supportsMtp,
+        isCustom: true,
+        isProprietary: model.isProprietary,
+        edition: model.edition,
+        proprietaryPolicy: model.proprietaryPolicy,
+      );
+      addCustomModel(updated);
+      return updated;
+    } on Object catch (error) {
+      if (_cancelled) return null;
+      if (error is AppProblem || error is PlatformException) rethrow;
+      if (error is FormatException) {
+        throw AppProblem(Problem.invalidWeightFile, error.message);
+      }
+      throw const AppProblem(Problem.importFailed);
+    } finally {
+      try {
+        if (await stage.exists()) await stage.delete();
+      } finally {
+        importingCustom = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Imports a special proprietary sideloaded `.pmllm` container using
+  /// Android Keystore attestation + hardware-bound obfuscated vault storage.
+  Future<ChatModel?> importProprietaryModel({
+    String? passphrase,
+    AttestationPolicy? policyOverride,
+  }) async {
+    if (isBusy) return null;
+    importingCustom = true;
+    _cancelled = false;
+    notifyListeners();
+    try {
+      final uri = await channel.invokeMethod<String>('pick');
+      if (uri == null || _cancelled) return null;
+      final model = await vault.importProprietary(
+        uri: uri,
+        passphrase: passphrase,
+        policyOverride: policyOverride,
+      );
+      addCustomModel(model);
+      return model;
+    } finally {
+      importingCustom = false;
+      notifyListeners();
+    }
+  }
+
+  Directory _adapterDirectory(ChatModel model) =>
+      Directory('${root.path}/adapters/${model.id}');
+
+  String _adapterExtension(ChatModel model) =>
+      model.format == ModelFormat.liteRtLm ? 'tflite' : 'gguf';
+
+  File? adapterFile(ChatModel model, String id) {
+    if (!model.supportsLora || !_shaId.hasMatch(id)) return null;
+    final ext = _adapterExtension(model);
+    final primary = File('${_adapterDirectory(model).path}/$id.$ext');
+    if (primary.existsSync()) return primary;
+    final fallback = File('${_adapterDirectory(model).path}/$id.gguf');
+    return fallback.existsSync() ? fallback : null;
+  }
+
+  Future<String?> _adapterName(ChatModel model, File file) async {
+    if (model.format == ModelFormat.liteRtLm) {
+      final length = await file.length();
+      if (length < 16) {
+        throw const FormatException('Empty LiteRT LoRA adapter');
+      }
+      final input = await file.open();
+      try {
+        final header = await input.read(8);
+        if (header.length < 8) {
+          throw const FormatException('Truncated LiteRT LoRA header');
+        }
+        // Standard TFLite FlatBuffer has magic 'TFL3' at offset 4, or raw LoRA bin.
+        final labelFile = File('${file.path}.label');
+        if (await labelFile.exists()) {
+          final text = (await labelFile.readAsString()).trim();
+          if (text.isNotEmpty) return text;
+        }
+        return null;
+      } finally {
+        await input.close();
+      }
+    }
+    final info = await inspectGguf(file);
+    final allowedFamily =
+        model.family == ModelFamily.general ||
+        info.architecture == model.family.name ||
+        ModelFamily.fromArchitecture(info.architecture) == model.family;
+    if (!info.isAdapter || !allowedFamily) {
+      throw const FormatException('Incompatible LoRA metadata');
+    }
+    return info.name;
   }
 
   Future<List<LoraAdapter>> adapters(ChatModel model) async {
@@ -202,9 +569,13 @@ class ArtifactStore extends ChangeNotifier {
     final adapters = <LoraAdapter>[];
     await for (final item in directory.list(followLinks: false)) {
       final name = item.uri.pathSegments.last;
-      if (item is! File || !name.endsWith('.gguf')) continue;
-      final id = name.substring(0, name.length - 5);
-      if (!_adapterId.hasMatch(id)) continue;
+      if (item is! File ||
+          (!name.endsWith('.gguf') && !name.endsWith('.tflite'))) {
+        continue;
+      }
+      final dot = name.lastIndexOf('.');
+      final id = name.substring(0, dot);
+      if (!_shaId.hasMatch(id)) continue;
       try {
         adapters.add((
           id: id,
@@ -218,7 +589,7 @@ class ArtifactStore extends ChangeNotifier {
     return adapters..sort((a, b) => a.label.compareTo(b.label));
   }
 
-  Future<void> importAdapter(ChatModel model) async {
+  Future<void> importAdapter(ChatModel model, {String? customLabel}) async {
     if (isBusy) return;
     if (!model.supportsLora) {
       throw const AppProblem(Problem.loraUnavailable);
@@ -238,12 +609,19 @@ class ArtifactStore extends ChangeNotifier {
         'bytes': _maxAdapterBytes,
       });
       if (_cancelled) return;
-      if (id == null || !_adapterId.hasMatch(id)) {
+      if (id == null || !_shaId.hasMatch(id)) {
         throw const AppProblem(Problem.verificationFailed);
       }
       await _adapterName(model, stage);
       final directory = await _adapterDirectory(model).create(recursive: true);
-      if (!_cancelled) await stage.rename('${directory.path}/$id.gguf');
+      final ext = _adapterExtension(model);
+      final target = '${directory.path}/$id.$ext';
+      if (!_cancelled) {
+        await stage.rename(target);
+        if (customLabel != null && customLabel.trim().isNotEmpty) {
+          await File('$target.label').writeAsString(customLabel.trim());
+        }
+      }
     } on Object catch (error) {
       if (_cancelled) return;
       if (error is AppProblem || error is PlatformException) rethrow;
@@ -264,7 +642,100 @@ class ArtifactStore extends ChangeNotifier {
 
   Future<void> removeAdapter(ChatModel model, String id) async {
     if (isBusy) return;
-    await adapterFile(model, id)?.delete();
+    final target = adapterFile(model, id);
+    if (target != null) {
+      await target.delete();
+      final label = File('${target.path}.label');
+      if (await label.exists()) await label.delete();
+    }
+    notifyListeners();
+  }
+
+  // --- Draft / MTP Model Management for llama.cpp speculative decoding ---
+
+  Directory _drafterDirectory(ChatModel model) =>
+      Directory('${root.path}/drafters/${model.id}');
+
+  File? drafterFile(ChatModel model, String id) {
+    if (!model.supportsExternalDrafter || !_shaId.hasMatch(id)) return null;
+    final target = File('${_drafterDirectory(model).path}/$id.gguf');
+    return target.existsSync() ? target : null;
+  }
+
+  Future<List<DraftModel>> drafters(ChatModel model) async {
+    final directory = _drafterDirectory(model);
+    if (!model.supportsExternalDrafter || !await directory.exists()) return [];
+    final items = <DraftModel>[];
+    await for (final item in directory.list(followLinks: false)) {
+      final name = item.uri.pathSegments.last;
+      if (item is! File || !name.endsWith('.gguf')) continue;
+      final id = name.substring(0, name.length - 5);
+      if (!_shaId.hasMatch(id)) continue;
+      final size = await item.length();
+      try {
+        final info = await inspectGguf(item);
+        items.add((
+          id: id,
+          label: info.name ?? '${info.architecture} · ${id.substring(0, 10)}',
+          bytes: size,
+        ));
+      } on FormatException {
+        items.add((id: id, label: id.substring(0, 12), bytes: size));
+      }
+    }
+    return items..sort((a, b) => a.label.compareTo(b.label));
+  }
+
+  Future<void> importDrafter(ChatModel model) async {
+    if (isBusy) return;
+    if (!model.supportsExternalDrafter) {
+      throw const AppProblem(Problem.drafterUnavailable);
+    }
+    final stage = File('${root.path}/drafter.import');
+    importingDrafter = true;
+    _cancelled = false;
+    notifyListeners();
+    try {
+      final uri = await channel.invokeMethod<String>('pick');
+      if (uri == null || _cancelled) return;
+      await root.create(recursive: true);
+      if (_cancelled) return;
+      final id = await channel.invokeMethod<String>('copyAdapter', {
+        'uri': uri,
+        'destination': stage.path,
+        'bytes': _maxDrafterBytes,
+      });
+      if (_cancelled) return;
+      if (id == null || !_shaId.hasMatch(id)) {
+        throw const AppProblem(Problem.verificationFailed);
+      }
+      final info = await inspectGguf(stage);
+      if (info.isAdapter || info.isProjector) {
+        throw const FormatException('Expected draft/MTP GGUF model');
+      }
+      final directory = await _drafterDirectory(model).create(recursive: true);
+      if (!_cancelled) await stage.rename('${directory.path}/$id.gguf');
+    } on Object catch (error) {
+      if (_cancelled) return;
+      if (error is AppProblem || error is PlatformException) rethrow;
+      if (error is FormatException) {
+        throw const AppProblem(Problem.invalidDrafter);
+      }
+      debugPrint(error.toString());
+      throw const AppProblem(Problem.importFailed);
+    } finally {
+      try {
+        if (await stage.exists()) await stage.delete();
+      } finally {
+        importingDrafter = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> removeDrafter(ChatModel model, String id) async {
+    if (isBusy) return;
+    await drafterFile(model, id)?.delete();
     notifyListeners();
   }
 
@@ -325,16 +796,22 @@ class ArtifactStore extends ChangeNotifier {
   }
 
   Future<void> remove(ChatModel model) async {
+    if (model.isProprietary) {
+      await vault.removeProprietary(model.id);
+      removeCustomModelEntry(model.id);
+      notifyListeners();
+      return;
+    }
     final p = model.projector;
     final shared =
         p != null &&
-        catalog.any(
+        allModels.any(
           (m) => m.id != model.id && m.projector == p && has(m.weights),
         );
     final tokenizer = model.tokenizer;
     final sharedTokenizer =
         tokenizer != null &&
-        catalog.any(
+        allModels.any(
           (entry) =>
               entry.id != model.id &&
               entry.tokenizer == tokenizer &&
@@ -349,6 +826,9 @@ class ArtifactStore extends ChangeNotifier {
         final item = File('${file(a).path}$suffix');
         if (await item.exists()) await item.delete();
       }
+    }
+    if (model.isCustom) {
+      removeCustomModelEntry(model.id);
     }
     notifyListeners();
   }
