@@ -4,6 +4,7 @@ import '../application/app_problem.dart';
 import '../data/artifacts.dart';
 import '../data/catalog.dart';
 import '../data/chat_store.dart';
+import '../security/proprietary_vault.dart';
 import 'metrics.dart';
 import 'runtime.dart';
 
@@ -29,12 +30,18 @@ Future<ExecuTorchSession> _load(String weights, String tokenizer) async {
 }
 
 class ExecuTorchRuntime implements ChatRuntime, MeasuredRuntime {
-  ExecuTorchRuntime(this.files, {ExecuTorchLoader load = _load})
-    : _loadModel = load;
+  ExecuTorchRuntime(
+    this.files, {
+    ExecuTorchLoader load = _load,
+    ProprietaryVaultService? vault,
+  }) : _loadModel = load,
+       _vault = vault ?? files.vault;
 
   final ArtifactStore files;
   final ExecuTorchLoader _loadModel;
+  final ProprietaryVaultService _vault;
   ExecuTorchSession? _model;
+  EphemeralModelHandle? _ephemeral;
   String? _modelId;
   bool _stopped = false;
   @override
@@ -46,19 +53,32 @@ class ExecuTorchRuntime implements ChatRuntime, MeasuredRuntime {
     Profile profile,
     List<Exchange> history,
     String text,
-    String? image,
-  ) async* {
+    String? image, {
+    String? audio,
+  }) async* {
     _stopped = false;
     lastMetrics = null;
     if (!files.ready(model)) {
       throw const AppProblem(Problem.installModelFirst);
     }
     if (image != null) throw const AppProblem(Problem.projectorRequired);
+    if (audio != null) throw const AppProblem(Problem.audioUnavailable);
     if (_modelId != model.id) {
       await release();
       if (_stopped) return;
+      String weightsPath;
+      if (model.isProprietary) {
+        final handle = await _vault.openEphemeral(
+          model.id,
+          policyOverride: model.proprietaryPolicy,
+        );
+        _ephemeral = handle;
+        weightsPath = handle.procPath;
+      } else {
+        weightsPath = files.file(model.weights).path;
+      }
       _model = await _loadModel(
-        files.file(model.weights).path,
+        weightsPath,
         files.file(model.tokenizer!).path,
       );
       _modelId = model.id;
@@ -67,9 +87,17 @@ class ExecuTorchRuntime implements ChatRuntime, MeasuredRuntime {
     final runner = _model!;
     runner.reset();
     if (_stopped) return;
-    lastMetrics = const RuntimeMetrics(backend: 'xnnpack');
+    final prompt = formatExecuTorchPrompt(
+      model.family,
+      profile.prompt,
+      history,
+      text,
+    );
+    final watch = Stopwatch()..start();
+    double? firstTokenMs;
+    var pieces = 0;
     await for (final piece in runner.generate(
-      qwen3Prompt(profile.prompt, history, text),
+      prompt,
       config: GenConfig(
         temperature: profile.temperature.clamp(0, 1).toDouble(),
         seqLen: profile.window,
@@ -79,9 +107,27 @@ class ExecuTorchRuntime implements ChatRuntime, MeasuredRuntime {
       if (_stopped) break;
       final visible = piece
           .replaceAll('<|im_end|>', '')
-          .replaceAll('<|endoftext|>', '');
-      if (visible.isNotEmpty) yield visible;
+          .replaceAll('<|endoftext|>', '')
+          .replaceAll('<|eot_id|>', '')
+          .replaceAll('<end_of_turn>', '');
+      if (visible.isNotEmpty) {
+        firstTokenMs ??= watch.elapsedMicroseconds / 1000;
+        pieces++;
+        yield visible;
+      }
     }
+    final totalMs = watch.elapsedMicroseconds / 1000;
+    final decodeMs = firstTokenMs != null && totalMs > firstTokenMs
+        ? totalMs - firstTokenMs
+        : totalMs;
+    lastMetrics = RuntimeMetrics(
+      backend: 'xnnpack',
+      outputTokens: pieces > 0 ? pieces : null,
+      engineTtftMs: firstTokenMs,
+      tokensPerSecond: pieces > 0 && decodeMs > 0
+          ? pieces * 1000 / decodeMs
+          : null,
+    );
   }
 
   @override
@@ -96,8 +142,25 @@ class ExecuTorchRuntime implements ChatRuntime, MeasuredRuntime {
     _model = null;
     _modelId = null;
     await runner?.dispose();
+    final ephemeral = _ephemeral;
+    _ephemeral = null;
+    if (ephemeral != null) {
+      await _vault.closeEphemeral(ephemeral.handleId);
+    }
   }
 }
+
+String formatExecuTorchPrompt(
+  ModelFamily family,
+  String instruction,
+  List<Exchange> history,
+  String text,
+) => switch (family) {
+  ModelFamily.llama3 => llama3Prompt(instruction, history, text),
+  ModelFamily.gemma3 || ModelFamily.gemma4 =>
+    gemmaPrompt(instruction, history, text),
+  _ => qwen3Prompt(instruction, history, text),
+};
 
 String qwen3Prompt(String instruction, List<Exchange> history, String text) {
   String message(String role, String value) =>
@@ -112,5 +175,43 @@ String qwen3Prompt(String instruction, List<Exchange> history, String text) {
     ],
     message('user', text),
     '<|im_start|>assistant\n<think>\n\n</think>\n\n',
+  ].join();
+}
+
+String llama3Prompt(String instruction, List<Exchange> history, String text) {
+  String block(String role, String value) =>
+      '<|start_header_id|>$role<|end_header_id|>\n\n'
+      '${value.replaceAll('<|eot_id|>', '')}<|eot_id|>';
+  return [
+    '<|begin_of_text|>',
+    if (instruction.isNotEmpty) block('system', instruction),
+    for (final turn in history) ...[
+      block('user', turn.question),
+      block('assistant', turn.answer),
+    ],
+    block('user', text),
+    '<|start_header_id|>assistant<|end_header_id|>\n\n',
+  ].join();
+}
+
+String gemmaPrompt(String instruction, List<Exchange> history, String text) {
+  String turnBlock(String role, String value) =>
+      '<start_of_turn>$role\n'
+      '${value.replaceAll('<end_of_turn>', '')}<end_of_turn>\n';
+  final firstPrefix = instruction.isNotEmpty ? '$instruction\n\n' : '';
+  return [
+    if (history.isEmpty)
+      turnBlock('user', '$firstPrefix$text')
+    else ...[
+      for (var i = 0; i < history.length; i++) ...[
+        turnBlock(
+          'user',
+          i == 0 ? '$firstPrefix${history[i].question}' : history[i].question,
+        ),
+        turnBlock('model', history[i].answer),
+      ],
+      turnBlock('user', text),
+    ],
+    '<start_of_turn>model\n',
   ].join();
 }

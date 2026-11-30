@@ -118,7 +118,7 @@ void main() async {
           .answer(
             model,
             profile,
-            [(question: question, image: path, answer: answer)],
+            [(question: question, image: path, audio: null, answer: answer)],
             vietnamese
                 ? 'Hình bên phải là hình gì và có màu gì?'
                 : 'What was on the right?',

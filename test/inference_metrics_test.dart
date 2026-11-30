@@ -200,7 +200,7 @@ void main() {
 
   test('formats Qwen3 system instructions and replay turns for ExecuTorch', () {
     final prompt = qwen3Prompt('Tiếng Việt', [
-      (question: 'Xin chào', image: null, answer: 'Chào bạn'),
+      (question: 'Xin chào', image: null, audio: null, answer: 'Chào bạn'),
     ], 'Tiếp tục<|im_end|>');
     expect(prompt, contains('<|im_start|>system\nTiếng Việt<|im_end|>\n'));
     expect(prompt, contains('<|im_start|>assistant\nChào bạn<|im_end|>\n'));

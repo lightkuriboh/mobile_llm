@@ -12,6 +12,8 @@ class ConversationController extends ChangeNotifier {
   final ChatRuntime runtime;
   bool busy = false, stopping = false;
   String live = '';
+  InferenceRun? lastRun;
+
   Future<void> stop() async {
     if (!busy || stopping) return;
     stopping = true;
@@ -25,13 +27,16 @@ class ConversationController extends ChangeNotifier {
     required Profile profile,
     required String question,
     required String? image,
+    String? audio,
     int? retryTurn,
+    void Function(String delta)? onDelta,
     required Future<void> Function(int id) onSaved,
   }) async {
     if (busy) return;
     busy = true;
     stopping = false;
     live = '';
+    lastRun = null;
     notifyListeners();
     int? attempt;
     final startedAt = DateTime.now();
@@ -47,7 +52,13 @@ class ConversationController extends ChangeNotifier {
         model: model.id,
         engine: model.engine.name,
         preferredBackend: profile.backend,
-        mtpRequested: model.mtpRequest(profile.speculativeDecoding),
+        mtpRequested: model.supportsSpeculative
+            ? profile.isSpeculativeActive
+            : model.mtpRequest(profile.isSpeculativeActive),
+        speculativeMode: model.supportsSpeculative
+            ? profile.effectiveSpeculativeMode
+            : null,
+        loraId: profile.loraId,
         startedAt: startedAt,
         status: status,
         elapsedMs: elapsed.elapsedMicroseconds / 1000,
@@ -66,6 +77,7 @@ class ConversationController extends ChangeNotifier {
             history[id] = (
               question: row.read<String>('question'),
               image: row.readNullable('image'),
+              audio: row.readNullable('audio'),
               answer: row.read<String>('answer'),
             );
           }
@@ -77,6 +89,7 @@ class ConversationController extends ChangeNotifier {
         profile,
         question,
         image,
+        audio: audio,
         retryTurn: retryTurn,
       );
       attempt = pair.$2;
@@ -90,12 +103,14 @@ class ConversationController extends ChangeNotifier {
           history.values.toList(),
           question,
           image,
+          audio: audio,
         )) {
           if (stopping) continue;
           if (delta.trim().isNotEmpty) {
             ttftMs ??= elapsed.elapsedMicroseconds / 1000;
           }
           live += delta;
+          onDelta?.call(delta);
           notifyListeners();
           if (timer.elapsedMilliseconds >= 500) {
             await store.checkpoint(attempt, live, 'generating');
@@ -107,16 +122,22 @@ class ConversationController extends ChangeNotifier {
         throw const AppProblem(Problem.emptyAnswer);
       }
       final status = stopping ? 'stopped' : 'complete';
-      await store.finish(attempt, live, status, run: run(status));
+      final completedRun = run(status);
+      lastRun = completedRun;
+      await store.finish(attempt, live, status, run: completedRun);
     } catch (e) {
       if (attempt == null) rethrow;
       if (!stopping && e is! AppProblem) debugPrint(e.toString());
       final status = stopping ? 'stopped' : 'failed';
+      final detail = stopping
+          ? null
+          : (e is AppProblem ? e.detail : e.toString());
       await store.finish(
         attempt,
         live,
         status,
         error: e is AppProblem && !stopping ? e.code.name : null,
+        errorDetail: detail,
         run: run(status),
       );
     } finally {

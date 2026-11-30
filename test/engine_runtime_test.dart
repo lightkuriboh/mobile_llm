@@ -20,8 +20,9 @@ class FakeRuntime implements ChatRuntime {
     Profile profile,
     List<Exchange> history,
     String text,
-    String? image,
-  ) => Stream.value('GGUF');
+    String? image, {
+    String? audio,
+  }) => Stream.value('GGUF');
 
   @override
   Future<void> stop() async {}

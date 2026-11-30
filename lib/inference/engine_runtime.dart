@@ -1,19 +1,26 @@
 import '../data/artifacts.dart';
 import '../data/catalog.dart';
 import '../data/chat_store.dart';
+import '../security/proprietary_vault.dart';
 import 'executorch_runtime.dart';
+import 'llama_cpp_runtime.dart';
 import 'metrics.dart';
 import 'runtime.dart';
 
-/// Routes each model to the runtime that can read its artifacts.
+/// Routes each model to the runtime that can read its artifacts and enriches
+/// completed measurements with live process peak RSS memory when available.
 class EngineRuntime implements ChatRuntime, MeasuredRuntime {
-  EngineRuntime(this.engines);
+  EngineRuntime(this.engines, {this.vault});
+
   final Map<InferenceEngine, ChatRuntime> engines;
+  final ProprietaryVaultService? vault;
   ChatRuntime? _active;
   bool _stopped = false;
+  RuntimeMetrics? _enrichedMetrics;
 
   @override
   RuntimeMetrics? get lastMetrics {
+    if (_enrichedMetrics != null) return _enrichedMetrics;
     final runtime = _active;
     return runtime is MeasuredRuntime
         ? (runtime as MeasuredRuntime).lastMetrics
@@ -26,16 +33,32 @@ class EngineRuntime implements ChatRuntime, MeasuredRuntime {
     Profile profile,
     List<Exchange> history,
     String text,
-    String? image,
-  ) async* {
+    String? image, {
+    String? audio,
+  }) async* {
     _stopped = false;
+    _enrichedMetrics = null;
     final runtime = engines[model.engine]!;
     if (runtime != _active) {
       await release();
       if (_stopped) return;
       _active = runtime;
     }
-    yield* runtime.answer(model, profile, history, text, image);
+    yield* runtime.answer(
+      model,
+      profile,
+      history,
+      text,
+      image,
+      audio: audio,
+    );
+    if (!_stopped && runtime is MeasuredRuntime) {
+      final base = (runtime as MeasuredRuntime).lastMetrics;
+      final mem = await vault?.memoryStats();
+      if (base != null && mem != null && mem.peakRssMb > 0) {
+        _enrichedMetrics = base.copyWith(peakRssMb: mem.peakRssMb);
+      }
+    }
   }
 
   @override
@@ -48,15 +71,17 @@ class EngineRuntime implements ChatRuntime, MeasuredRuntime {
   Future<void> release() async {
     final runtime = _active;
     _active = null;
+    _enrichedMetrics = null;
     await runtime?.release();
   }
 }
 
 EngineRuntime createNativeRuntime(ArtifactStore files) {
-  final local = LocalRuntime(files);
+  final edgeAi = LocalRuntime(files);
   return EngineRuntime({
-    InferenceEngine.llamaCpp: local,
-    InferenceEngine.liteRtLm: local,
+    InferenceEngine.llamaCpp: LlamaCppRuntime(files),
+    InferenceEngine.liteRtLm: edgeAi,
+    InferenceEngine.onnx: edgeAi,
     InferenceEngine.execuTorch: ExecuTorchRuntime(files),
-  });
+  }, vault: files.vault);
 }

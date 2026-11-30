@@ -18,8 +18,9 @@ class ControlledRuntime implements ChatRuntime {
     Profile profile,
     List<Exchange> history,
     String text,
-    String? image,
-  ) {
+    String? image, {
+    String? audio,
+  }) {
     this.history = history;
     started.complete();
     return responses.stream;
@@ -105,6 +106,7 @@ void main() {
     expect(rt.history!.single, (
       question: 'Describe',
       image: 'photo.png',
+      audio: null,
       answer: 'Blue square',
     ));
     rt.responses.add('Blue');
