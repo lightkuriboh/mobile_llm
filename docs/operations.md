@@ -111,9 +111,27 @@ Open the engine menu beside the current model in Chat. It lists installed, ready
 
 | Engine | Files and acquisition |
 | --- | --- |
-| llama.cpp | Import approved GGUF files. Catalog entries with pinned download sources also offer Download. Install the matching projector for vision-enabled GGUF models. |
-| LiteRT-LM | Import or download the catalog's compatible `.litertlm` bundle. |
-| ExecuTorch | Install both the Qwen3 0.6B XNNPACK `.pte` weights and its tokenizer JSON from Models. Each has an Import and Download action. Both files are verified against the published manifest. This export runs text on the CPU and supports temperature, context, output length and prompt settings. |
+| llama.cpp | Direct `llamadart 0.23.1` runtime with persistent CPU threadpool, warm KV prefix reuse, multi-LoRA scale (`0.0–2.0`), speculative decoding (`off` / `ngram` / `draft` / `mtp`), KV cache quantization (`f16`/`q8_0`/`q4_0`), Flash Attention, DRY penalty, and `enableThinking` toggle. Import catalog or custom sideload GGUF files + companion `mmproj` projectors. |
+| LiteRT-LM | Import or download `.litertlm` bundles. Supports warm session reuse, bundled MTP speculative decoding, native `.tflite` LoRA hot-swapping, direct multimodal vision + audio, and CPU/GPU/NPU backend selection. |
+| ONNX GenAI | Download ONNX Runtime GenAI INT4 models from Hugging Face (`Qwen2.5 0.5B · ONNX INT4`, `Phi-4 Mini · ONNX INT4`) via Models. |
+| ExecuTorch | Install `.pte` weights and tokenizer JSON from Models. Supports Qwen 3, Llama 3, and Gemma prompt templates on CPU XNNPACK. |
+
+## Benchmark Lab, Speech, and Proprietary `.pmllm` Vault
+
+- **Benchmark Lab** (speedometer icon in the AppBar): Runs reproducible (`temp=0, seed=42`) **Text throughput (Cold vs. Warm KV)**, **Speculative / MTP A/B**, and **LoRA hot-swap A/B** suites alongside live device, Vulkan, memory, and Android Keystore attestation diagnostics, with one-tap JSON export.
+- **Speech (Talk to it & Talk back)**: Use the microphone button to dictate offline (Android `SpeechRecognizer` or LiteRT Moonshine Tiny STT installed from **Models → Speech**) or record/attach 16 kHz mono WAV direct audio for Gemma 4 audio models. Enable **Voice replies (TTS)** for sentence-chunked streaming offline speech (Android `TextToSpeech` or LiteRT Matcha-TTS) with automatic barge-in.
+- **Proprietary sideload vault (`.pmllm`, proprietary models only)**: Open catalog and standard custom sideloads remain completely open. To protect proprietary sideload weights against file extraction, package them on your workstation with:
+
+```sh
+python3 tool/pack_proprietary_model.py pack \
+  --input /path/to/model.gguf \
+  --output /path/to/model.pmllm \
+  --id prop_model_id \
+  --label "My Proprietary Model" \
+  --policy strictHardware
+```
+
+Import the `.pmllm` file via **Models → Import proprietary (.pmllm)**. On Android, `ProprietaryVault.kt` verifies the ECDSA P-256 manifest, checks Android Keystore hardware attestation against the policy (`strictHardware`, `standardDevice`, or `auditOnly`), re-wraps the per-model DEK under Android Keystore AES-256-GCM inside `noBackupFilesDir/vault/`, and decrypts/de-obfuscates weights ephemerally into an anonymous `memfd_create` / unlinked file descriptor (`setModelFromFileDescriptor`) so plaintext weights are never persisted to disk.
 
 The **Inference statistics** button opens the local attempt log and views grouped by model, engine and actual compute backend. Completed attempts feed the aggregate views. Each metric uses its own count of available samples. Standard deviation is the population standard deviation. Median, P90 and P95 use linear interpolation. Deleting a chat deletes its attempt statistics with it.
 

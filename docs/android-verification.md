@@ -44,3 +44,27 @@ On 27 November 2026, the Qwen3 0.6B XNNPACK model and tokenizer matched the publ
 ## LoRA sideload smoke test
 
 On 27 November 2026, the Android arm64 emulator imported a synthetic rank-one GGUF adapter via the system document picker. The Vietnamese UI showed its metadata name and allowed it to be selected in Chat settings. Qwen3 0.6B completed a CPU reply with airplane mode on and Wi-Fi off. The adapter tensors were zero-valued. Trained-adapter behavior and performance remain unmeasured.
+
+## Multimodal Testing Hub upgrade (1 December 2026)
+
+Verified on `Pixel_10a` AVD (API 37, `arm64-v8a` translated on `x86_64`, 5.7 GiB guest RAM) with the arm64 release APK (`156.2 MB`, `llamadart 0.23.1`, `litertlm_dart 0.20.0+3`, `flutter_edge_ai_onnx 0.10.1`, `flutter_edge_ai_speech 0.7.0`, `executorch_flutter`):
+
+### Before vs. After (`Qwen3 0.6B · Q8_0`, warm Turn 2, CPU)
+
+| Metric | Baseline (`llamadart 0.20.8`) | Upgraded (`llamadart 0.23.1` + KV reuse + `enableThinking: false`) | Delta |
+| --- | --- | --- | --- |
+| Decode speed | 3.41 tok/s | 17.83 tok/s | **5.23× faster** |
+| App TTFT | 2333.41 ms | 1128.63 ms | **−51.6%** |
+| Engine TTFT | 2312.92 ms | 1075.77 ms | **−53.5%** |
+| Prefill time | — | 1065.03 ms | Newly reported |
+| Cached KV tokens | — | 47 / 75 (62.7%) | Warm prefix reuse |
+| Peak RSS | — | 1943.89 MB | Live `/proc/self/status` |
+
+### Verified feature journeys
+
+- **Schema v3 → v4 live upgrade**: Upgrading in-place (`adb install -r`) preserved existing chats and inference runs without data loss.
+- **LoRA hot-swapping (`llama.cpp`)**: Imported `qwen3_06b_test_lora.gguf` and swapped via the Chat quick-swap chip with ~51 ms overhead (no base weight reload), generating at 14.88 tok/s with `LoRA:f0b95787` persisted in statistics.
+- **Custom sideload + external drafter speculative A/B**: Imported `smollm2-360m-instruct-q8_0.gguf` (368.5 MiB) via **Add custom model** and `SmolLM2-135M-Instruct-Q2_K_L.gguf` (84.1 MiB) via **Draft / MTP models**. Benchmark Lab ran deterministic A/B parity (`temp=0, seed=42`): Baseline OFF = 14.52 tok/s vs. External Draft = 3.17 tok/s with native acceptance telemetry (`Acc 21.9%`), and N-gram speculative A/B on `SmolLM2 135M` = 12.88 tok/s → 11.37 tok/s.
+- **Proprietary `.pmllm` vault (attestation + obfuscation + zero-disk FD)**: Packed `SmolLM2-135M-Instruct-Q4_K_L.gguf` (100.57 MiB) with `tool/pack_proprietary_model.py` (chunked AES-256-GCM + byte-rotate/XOR obfuscation, zero plaintext headers). Live Android Keystore attestation reported `SOFTWARE`, 3-cert chain, APK signing SHA-256; `strictHardware` policy correctly blocked import on the emulator, while `standardDevice` re-wrapped the DEK into Android Keystore in `noBackupFilesDir/vault/` and streamed inference via `memfd_create` + `setModelFromFileDescriptor` at 22.8 tok/s (5.8 s cold total).
+- **Speech & Localization**: Android offline TTS (`com.google.android.tts`) initialized cleanly and spoke replies; **Speech** tab and **Tiếng Việt** localization rendered cleanly with zero logcat exceptions.
+- **Automated quality gates**: `flutter analyze` (0 issues), `flutter test --coverage` (65/65 passed), `python3 tool/check_coverage.py` (90.82%, ≥ 90% required).
