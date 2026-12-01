@@ -78,9 +78,12 @@ void main() {
           (m) => m.family == ModelFamily.gemma4 && m.format == ModelFormat.gguf,
         )
         .toList();
-    expect(gg.length, 4);
+    expect(gg.length, 6);
     expect(gg[0].projector, gg[1].projector);
-    expect(gg[0].projector, isNot(gg[2].projector));
+    expect(gg[1].projector, gg[2].projector);
+    expect(gg[3].projector, gg[4].projector);
+    expect(gg[4].projector, gg[5].projector);
+    expect(gg[0].projector, isNot(gg[3].projector));
   });
   test('Vietnamese titles keep combining marks and text intact', () async {
     final db = ChatStore(NativeDatabase.memory());

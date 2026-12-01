@@ -347,7 +347,10 @@ void main() {
       expect(store.vision(b), true);
       await store.remove(b);
       expect(store.vision(b), false);
-      expect(store.vision(catalog[2]), true);
+      expect(
+        store.vision(catalog.firstWhere((m) => m.id == 'e2bLite')),
+        true,
+      );
     },
   );
 }

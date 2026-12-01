@@ -190,6 +190,12 @@ const e2bQ2 = Artifact(
   3009448896,
   'https://huggingface.co/HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive/resolve/da8593c3e407afcd3e7da94ff2d69d77e2a28a48/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive-Q2_K_P.gguf',
 );
+const e2bQ4 = Artifact(
+  'Gemma-4-E2B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf',
+  'aa866c1e514468f3d0f33971679d63c11b7c9c47acddd1cc5785fc467e52c21d',
+  3450277824,
+  'https://huggingface.co/HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive/resolve/da8593c3e407afcd3e7da94ff2d69d77e2a28a48/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf',
+);
 const e2bQ8 = Artifact(
   'Gemma-4-E2B-Uncensored-HauhauCS-Aggressive-Q8_K_P.gguf',
   'dfee358c38cc41419dd538d9afe2e22245738c752a2e6b5adb9a6654cf30d67b',
@@ -213,6 +219,12 @@ const e4bQ2 = Artifact(
   '1292d4767733de9e182a9bfd274d371103f0695cc0ca1f5f6678e5a855942d42',
   4431882208,
   'https://huggingface.co/HauhauCS/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive/resolve/45b6a334b4bcd1d7f37179df58b3b1d66a184e5d/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-Q2_K_P.gguf',
+);
+const e4bQ4 = Artifact(
+  'Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf',
+  '05146429870f4ec4c16882f44bec29c51e4797463ad7080044a5c748cabb2486',
+  5369246688,
+  'https://huggingface.co/HauhauCS/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive/resolve/45b6a334b4bcd1d7f37179df58b3b1d66a184e5d/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf',
 );
 const e4bQ8 = Artifact(
   'Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-Q8_K_P.gguf',
@@ -302,17 +314,17 @@ const qwen3ExecuTorch = ChatModel(
 const qwen25Onnx = ChatModel(
   'qwen25_05b_onnx',
   'Qwen2.5 0.5B · ONNX INT4',
-  Artifact('onnx/qwen25_05b_onnx/genai_config.json', '', 390000000),
+  Artifact('onnx/qwen25_05b_onnx/genai_config.json', '', 877989556),
   family: ModelFamily.qwen3,
   format: ModelFormat.onnx,
   edition: 'ORT-GenAI CPU',
-  huggingFaceRepo: 'onnx-community/Qwen2.5-0.5B-Instruct-ONNX-GQA',
+  huggingFaceRepo: 'xiaoyao9184/Qwen2.5-0.5B-Instruct-onnx-genai',
 );
 
 const phi4MiniOnnx = ChatModel(
   'phi4_mini_onnx',
   'Phi-4 Mini · ONNX INT4',
-  Artifact('onnx/phi4_mini_onnx/genai_config.json', '', 2500000000),
+  Artifact('onnx/phi4_mini_onnx/genai_config.json', '', 4930563630),
   family: ModelFamily.phi,
   format: ModelFormat.onnx,
   edition: 'Microsoft ORT-GenAI',
@@ -324,6 +336,16 @@ const catalog = [
     'e2bQ2',
     'Gemma 4 E2B · Q2_K_P',
     e2bQ2,
+    family: ModelFamily.gemma4,
+    format: ModelFormat.gguf,
+    projector: e2bVision,
+    hasAudioProjector: true,
+    edition: 'HauhauCS Aggressive',
+  ),
+  ChatModel(
+    'e2bQ4',
+    'Gemma 4 E2B · Q4_K_P',
+    e2bQ4,
     family: ModelFamily.gemma4,
     format: ModelFormat.gguf,
     projector: e2bVision,
@@ -354,6 +376,16 @@ const catalog = [
     'e4bQ2',
     'Gemma 4 E4B · Q2_K_P',
     e4bQ2,
+    family: ModelFamily.gemma4,
+    format: ModelFormat.gguf,
+    projector: e4bVision,
+    hasAudioProjector: true,
+    edition: 'HauhauCS Aggressive',
+  ),
+  ChatModel(
+    'e4bQ4',
+    'Gemma 4 E4B · Q4_K_P',
+    e4bQ4,
     family: ModelFamily.gemma4,
     format: ModelFormat.gguf,
     projector: e4bVision,

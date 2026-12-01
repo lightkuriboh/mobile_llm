@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
@@ -5,7 +6,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show ChangeNotifier, debugPrint;
 import 'package:flutter/services.dart';
-import 'package:flutter_edge_ai/flutter_edge_ai.dart' as edge;
+import 'package:flutter_edge_ai_onnx/flutter_edge_ai_onnx.dart';
 // The pinned llama.cpp SDK has a bounded GGUF reader but does not export it.
 // ignore: implementation_imports
 import 'package:llamadart/src/core/image/image_model_classifier.dart';
@@ -16,6 +17,47 @@ import 'catalog.dart';
 
 typedef LoraAdapter = ({String id, String label});
 typedef DraftModel = ({String id, String label, int bytes});
+typedef OnnxRemoteFile = ({String name, String url});
+typedef OnnxRepoResolver = Future<List<OnnxRemoteFile>> Function(String repo);
+
+enum DownloadState { queued, resolving, downloading, verifying }
+
+class DownloadTask {
+  DownloadTask({
+    required this.id,
+    required this.label,
+    this.artifact,
+    this.onnxModel,
+    this.state = DownloadState.queued,
+    this.downloadedBytes = 0,
+    this.totalBytes = 0,
+    Completer<void>? completer,
+  }) : completer = completer ?? Completer<void>();
+
+  final String id;
+  final String label;
+  final Artifact? artifact;
+  final ChatModel? onnxModel;
+  DownloadState state;
+  int downloadedBytes;
+  int totalBytes;
+  List<OnnxRemoteFile>? resolvedOnnxFiles;
+  final Completer<void> completer;
+
+  double get progress =>
+      totalBytes > 0 ? (downloadedBytes / totalBytes).clamp(0.0, 1.0) : 0.0;
+}
+
+Future<List<OnnxRemoteFile>> _defaultResolveOnnxRepo(String repo) async {
+  final resolved = await const OnnxHuggingFaceResolver().resolve(repo);
+  final files = resolved.files;
+  if (files == null || files.isEmpty) {
+    throw StateError('No ONNX files resolved for $repo');
+  }
+  return [
+    for (final f in files) (name: f.name, url: f.url),
+  ];
+}
 
 /// Metadata extracted from a GGUF header during custom sideloading.
 typedef GgufInspection = ({
@@ -28,40 +70,83 @@ typedef GgufInspection = ({
 });
 
 class ArtifactStore extends ChangeNotifier {
-  ArtifactStore(this.root, {ProprietaryVaultService? vault})
-    : vault = vault ?? const ProprietaryVaultService() {
+  ArtifactStore(
+    this.root, {
+    ProprietaryVaultService? vault,
+    OnnxRepoResolver? onnxResolver,
+  }) : vault = vault ?? const ProprietaryVaultService(),
+       _onnxResolver = onnxResolver ?? _defaultResolveOnnxRepo {
     channel.setMethodCallHandler((call) async {
-      if (call.method == 'progress' && current != null) {
-        final denom = current!.bytes > 0 ? current!.bytes : 1;
-        progress = ((call.arguments as int) / denom).clamp(0.0, 1.0);
+      if (call.method == 'progress' && _importingArtifact != null) {
+        final denom = _importingArtifact!.bytes > 0
+            ? _importingArtifact!.bytes
+            : 1;
+        _importProgress = ((call.arguments as int) / denom).clamp(0.0, 1.0);
+        _lastProgress = _importProgress;
         notifyListeners();
+      } else if (call.method == 'downloadEvent' && call.arguments is Map) {
+        handleNativeDownloadEvent(
+          Map<String, Object?>.from(call.arguments as Map),
+        );
       }
     });
   }
 
   final Directory root;
   final ProprietaryVaultService vault;
+  final OnnxRepoResolver _onnxResolver;
   static const channel = MethodChannel('pocket/files');
-  Artifact? current;
+
+  Artifact? _importingArtifact;
+  double _importProgress = 0;
+  double _lastProgress = 0;
+  final List<DownloadTask> _queue = [];
+  final Set<String> _nativeJobs = {};
+  bool _pumpingDartQueue = false;
+  String? _activeDartTaskId;
+
+  List<DownloadTask> get downloadQueue => List.unmodifiable(_queue);
+  DownloadTask? get activeDownload => _queue.isEmpty ? null : _queue.first;
+  bool get isDownloading => _queue.isNotEmpty;
+
   bool importingAdapter = false;
   bool importingDrafter = false;
   bool importingCustom = false;
-  bool get isBusy =>
-      current != null ||
+  bool get isImporting =>
+      _importingArtifact != null ||
       importingAdapter ||
       importingDrafter ||
       importingCustom;
+
+  Artifact? get current =>
+      _importingArtifact ??
+      activeDownload?.artifact ??
+      activeDownload?.onnxModel?.weights;
+
+  bool get isBusy => isImporting || isDownloading;
 
   static final _shaId = RegExp(r'^[0-9a-f]{64}$');
   static const _maxAdapterBytes = 512 * 1024 * 1024;
   static const _maxDrafterBytes = 2 * 1024 * 1024 * 1024;
   static const _maxCustomModelBytes = 24 * 1024 * 1024 * 1024;
 
-  double progress = 0;
+  double get progress => _importingArtifact != null
+      ? _importProgress
+      : (activeDownload?.progress ?? _lastProgress);
+
   HttpClient? _client;
   ReceivePort? _verification;
-  bool get verifying => _verification != null;
+  bool get verifying =>
+      _verification != null || activeDownload?.state == DownloadState.verifying;
   bool _cancelled = false;
+  bool _dartDownloadCancelled = false;
+
+  int queuePosition(String id) => _queue.indexWhere((t) => t.id == id);
+  bool isQueuedOrActive(Artifact a) => queuePosition(a.name) >= 0;
+  bool isModelDownloading(ChatModel m) =>
+      isQueuedOrActive(m.weights) ||
+      (m.projector != null && isQueuedOrActive(m.projector!)) ||
+      (m.tokenizer != null && isQueuedOrActive(m.tokenizer!));
 
   final List<ChatModel> _customModels = [];
   List<ChatModel> get customModels => List.unmodifiable(_customModels);
@@ -123,23 +208,198 @@ class ArtifactStore extends ChangeNotifier {
 
   File _partial(Artifact a) => File('${file(a).path}.download');
 
+  bool _isOnnxArtifact(Artifact a) => a.name.endsWith('/genai_config.json');
+
   int partialBytes(Artifact a) {
+    if (_isOnnxArtifact(a)) {
+      if (has(a)) return 0;
+      final dir = file(a).parent;
+      if (!dir.existsSync()) return 0;
+      var total = 0;
+      for (final entry in dir.listSync(followLinks: false)) {
+        if (entry is File) total += entry.lengthSync();
+      }
+      return total;
+    }
     final stage = _partial(a);
     return stage.existsSync() ? stage.lengthSync() : 0;
   }
 
   void discardPartial(Artifact a) {
-    if (isBusy) return;
-    final stage = _partial(a);
-    if (stage.existsSync()) stage.deleteSync();
+    if (isImporting || isQueuedOrActive(a)) return;
+    if (_isOnnxArtifact(a)) {
+      if (!has(a)) {
+        final dir = file(a).parent;
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      }
+    } else {
+      final stage = _partial(a);
+      if (stage.existsSync()) stage.deleteSync();
+    }
     notifyListeners();
   }
 
   Future<void> cancel() async {
-    _cancelled = true;
-    _client?.close(force: true);
-    _verification?.sendPort.send(null);
-    await channel.invokeMethod<void>('cancel');
+    if (isImporting) {
+      _cancelled = true;
+      await channel.invokeMethod<void>('cancel');
+    }
+    final active = activeDownload;
+    if (active != null) {
+      await cancelDownload(active.id);
+    }
+  }
+
+  Future<void> cancelDownload(String id) async {
+    final idx = queuePosition(id);
+    if (idx < 0) return;
+    final task = _queue[idx];
+    if (_nativeJobs.contains(id)) {
+      try {
+        await channel.invokeMethod<void>('cancelDownload', {'id': id});
+      } on MissingPluginException {
+        // Ignore on platforms without the native download service.
+      }
+      if (idx > 0) {
+        _queue.removeAt(idx);
+        _nativeJobs.remove(id);
+        if (!task.completer.isCompleted) task.completer.complete();
+        notifyListeners();
+      }
+      return;
+    }
+    if (_activeDartTaskId == id) {
+      _dartDownloadCancelled = true;
+      _client?.close(force: true);
+      _verification?.sendPort.send(null);
+      return;
+    }
+    _queue.removeAt(idx);
+    if (!task.completer.isCompleted) task.completer.complete();
+    notifyListeners();
+  }
+
+  Future<void> cancelAllDownloads() async {
+    final ids = [for (final t in _queue) t.id];
+    if (_nativeJobs.isNotEmpty) {
+      try {
+        await channel.invokeMethod<void>('cancelAllDownloads');
+      } on MissingPluginException {
+        // Ignore when native service isn't available.
+      }
+    }
+    for (final id in ids.reversed) {
+      await cancelDownload(id);
+    }
+  }
+
+  /// Syncs any active or queued downloads still running in Android's
+  /// `ModelDownloadService` after an Activity recreate.
+  Future<void> syncNativeDownloads() async {
+    try {
+      final raw = await channel.invokeMethod<Map<Object?, Object?>>(
+        'downloadStatus',
+      );
+      if (raw == null) return;
+      final active = raw['active'];
+      if (active is Map) {
+        final id = active['id'] as String?;
+        if (id != null && queuePosition(id) < 0) {
+          final task = DownloadTask(
+            id: id,
+            label: (active['label'] as String?) ?? id,
+            state: active['state'] == 'verifying'
+                ? DownloadState.verifying
+                : DownloadState.downloading,
+            downloadedBytes: (active['downloadedBytes'] as num?)?.toInt() ?? 0,
+            totalBytes: (active['totalBytes'] as num?)?.toInt() ?? 0,
+          );
+          _queue.insert(0, task);
+          _nativeJobs.add(id);
+        }
+      }
+      final queued = raw['queued'];
+      if (queued is List) {
+        for (final entry in queued) {
+          if (entry is! Map) continue;
+          final id = entry['id'] as String?;
+          if (id != null && queuePosition(id) < 0) {
+            _queue.add(
+              DownloadTask(
+                id: id,
+                label: (entry['label'] as String?) ?? id,
+                state: DownloadState.queued,
+                totalBytes: (entry['totalBytes'] as num?)?.toInt() ?? 0,
+              ),
+            );
+            _nativeJobs.add(id);
+          }
+        }
+      }
+      if (_queue.isNotEmpty) notifyListeners();
+    } on MissingPluginException {
+      // Host / non-Android platform.
+    } on PlatformException {
+      // Non-fatal startup sync failure.
+    }
+  }
+
+  /// Applies progress, completion, cancellation, or error events emitted by
+  /// Android's foreground `ModelDownloadService`.
+  void handleNativeDownloadEvent(Map<String, Object?> event) {
+    final type = event['type'] as String?;
+    final id = event['id'] as String?;
+    if (type == null || id == null) return;
+    final idx = queuePosition(id);
+    if (idx < 0) return;
+    final task = _queue[idx];
+    final downloaded = (event['downloadedBytes'] as num?)?.toInt();
+    final total = (event['totalBytes'] as num?)?.toInt();
+    if (downloaded != null) task.downloadedBytes = downloaded;
+    if (total != null && total > 0) task.totalBytes = total;
+
+    switch (type) {
+      case 'queued':
+        task.state = DownloadState.queued;
+      case 'progress':
+        task.state = DownloadState.downloading;
+      case 'verifying':
+        task.state = DownloadState.verifying;
+      case 'complete':
+        _queue.removeAt(idx);
+        _nativeJobs.remove(id);
+        if (!task.completer.isCompleted) task.completer.complete();
+      case 'cancelled':
+        _queue.removeAt(idx);
+        _nativeJobs.remove(id);
+        if (!task.completer.isCompleted) task.completer.complete();
+      case 'error':
+        _queue.removeAt(idx);
+        _nativeJobs.remove(id);
+        final code = event['code'] as String?;
+        final message = event['message'] as String?;
+        final problem = switch (code) {
+          'notEnoughSpace' => const AppProblem(Problem.notEnoughSpace),
+          'verificationFailed' => const AppProblem(Problem.verificationFailed),
+          _ => AppProblem(Problem.downloadFailed, message),
+        };
+        if (!task.completer.isCompleted) {
+          task.completer.completeError(problem);
+        }
+    }
+    notifyListeners();
+  }
+
+  Future<bool> _tryStartNativeJob(Map<String, Object?> payload) async {
+    try {
+      final started = await channel.invokeMethod<bool>(
+        'enqueueDownload',
+        payload,
+      );
+      return started == true;
+    } on MissingPluginException {
+      return false;
+    }
   }
 
   // Call only on a staged copy whose size and digest have been verified.
@@ -164,130 +424,324 @@ class ArtifactStore extends ChangeNotifier {
     }
   }
 
-  Future<void> install(Artifact a, {required bool download}) async {
-    if (isBusy || has(a)) return;
+  /// Adds an artifact to the background download queue (or awaits it if already
+  /// queued) without blocking other models from being enqueued or used.
+  Future<void> enqueueDownload(Artifact a, {String? label}) async {
+    if (has(a)) return;
     final url = a.url;
-    if (download && url == null) {
+    if (url == null) {
       throw const AppProblem(Problem.downloadFailed);
     }
-    current = a;
-    progress = 0;
+    final existingIdx = queuePosition(a.name);
+    if (existingIdx >= 0) {
+      return _queue[existingIdx].completer.future;
+    }
+    final task = DownloadTask(
+      id: a.name,
+      label: label ?? a.name,
+      artifact: a,
+      state: DownloadState.queued,
+      downloadedBytes: partialBytes(a),
+      totalBytes: a.bytes,
+    );
+    _queue.add(task);
+    notifyListeners();
+
+    final nativeStarted = await _tryStartNativeJob({
+      'id': task.id,
+      'label': task.label,
+      'totalBytes': a.bytes,
+      'rootDir': root.path,
+      'files': [
+        {
+          'url': url,
+          'stagePath': _partial(a).path,
+          'targetPath': file(a).path,
+          'expectedBytes': a.bytes,
+          'expectedSha': a.sha,
+        },
+      ],
+    });
+    if (nativeStarted) {
+      _nativeJobs.add(task.id);
+      return task.completer.future;
+    }
+    unawaited(_pumpDartQueue());
+    return task.completer.future;
+  }
+
+  /// Resolves an ONNX Runtime GenAI model directory from Hugging Face and
+  /// enqueues all files into the background download queue, writing
+  /// `genai_config.json` last so partial installs are never treated as ready.
+  Future<void> enqueueOnnxDownload(ChatModel model) async {
+    final repo = model.huggingFaceRepo;
+    if (repo == null || has(model.weights)) return;
+    final id = model.weights.name;
+    final existingIdx = queuePosition(id);
+    if (existingIdx >= 0) {
+      return _queue[existingIdx].completer.future;
+    }
+    final task = DownloadTask(
+      id: id,
+      label: model.label,
+      onnxModel: model,
+      state: DownloadState.resolving,
+      downloadedBytes: partialBytes(model.weights),
+      totalBytes: model.weights.bytes,
+    );
+    _queue.add(task);
+    notifyListeners();
+
+    final List<OnnxRemoteFile> remoteFiles;
+    try {
+      remoteFiles = await _onnxResolver(repo);
+    } on Object catch (error) {
+      final idx = queuePosition(id);
+      if (idx >= 0) _queue.removeAt(idx);
+      notifyListeners();
+      if (task.completer.isCompleted) return;
+      debugPrint('ONNX repo resolution failed for $repo: $error');
+      final problem = AppProblem(Problem.downloadFailed, error.toString());
+      task.completer.completeError(problem);
+      return task.completer.future;
+    }
+
+    if (queuePosition(id) < 0 || task.completer.isCompleted) {
+      return;
+    }
+    final ordered = [
+      ...remoteFiles.where((f) => f.name != 'genai_config.json'),
+      ...remoteFiles.where((f) => f.name == 'genai_config.json'),
+    ];
+    task.resolvedOnnxFiles = ordered;
+    task.state = DownloadState.queued;
+    notifyListeners();
+
+    final targetDir = file(model.weights).parent;
+    final nativeStarted = await _tryStartNativeJob({
+      'id': task.id,
+      'label': task.label,
+      'totalBytes': model.weights.bytes,
+      'rootDir': root.path,
+      'files': [
+        for (final entry in ordered)
+          {
+            'url': entry.url,
+            'stagePath': '${targetDir.path}/${entry.name}.download',
+            'targetPath': '${targetDir.path}/${entry.name}',
+            'expectedBytes': 0,
+            'expectedSha': '',
+          },
+      ],
+    });
+    if (nativeStarted) {
+      _nativeJobs.add(task.id);
+      return task.completer.future;
+    }
+    unawaited(_pumpDartQueue());
+    return task.completer.future;
+  }
+
+  Future<void> install(Artifact a, {required bool download}) async {
+    if (download) {
+      return enqueueDownload(a);
+    }
+    if (isImporting || has(a)) return;
+    _importingArtifact = a;
+    _importProgress = 0;
+    _lastProgress = 0;
     _cancelled = false;
     notifyListeners();
     final target = file(a);
-    final stage = download ? _partial(a) : File('${target.path}.import');
+    final stage = File('${target.path}.import');
     try {
       await target.parent.create(recursive: true);
-      var offset = download && await stage.exists() ? await stage.length() : 0;
-      if (offset > a.bytes) {
-        await stage.delete();
-        offset = 0;
-      }
       final space = await channel.invokeMethod<int>('space');
       if (_cancelled) return;
-      if (offset != a.bytes &&
-          space != null &&
-          space < a.bytes - offset + 64 * 1024 * 1024) {
+      if (space != null && space < a.bytes + 64 * 1024 * 1024) {
         throw const AppProblem(Problem.notEnoughSpace);
       }
-      if (download) {
-        if (offset != a.bytes) {
-          await _download(a, Uri.parse(url!), stage, offset);
-        }
-        if (_cancelled) return;
-        final length = await stage.length();
-        if (_cancelled) return;
-        if (length < a.bytes) {
-          throw const AppProblem(Problem.downloadFailed);
-        }
-        final digest = await _verify(stage);
-        if (_cancelled) return;
-        if (digest != a.sha) {
-          await stage.delete();
-          throw const AppProblem(Problem.verificationFailed);
-        }
-      } else {
-        final uri = await channel.invokeMethod<String>('pick');
-        if (uri == null || _cancelled) return;
-        final alternate = a.alternateImport;
-        await channel.invokeMethod<void>('copy', {
-          'uri': uri,
-          'destination': stage.path,
-          'sha': a.sha,
-          'bytes': a.bytes,
-          if (alternate != null) ...{
-            'alternateBytes': alternate.bytes,
-            'alternateSha': alternate.sha,
-          },
-        });
-        if (!_cancelled) await prepareVerifiedImport(a, stage);
-      }
+      final uri = await channel.invokeMethod<String>('pick');
+      if (uri == null || _cancelled) return;
+      final alternate = a.alternateImport;
+      await channel.invokeMethod<void>('copy', {
+        'uri': uri,
+        'destination': stage.path,
+        'sha': a.sha,
+        'bytes': a.bytes,
+        if (alternate != null) ...{
+          'alternateBytes': alternate.bytes,
+          'alternateSha': alternate.sha,
+        },
+      });
+      if (!_cancelled) await prepareVerifiedImport(a, stage);
       if (!_cancelled) await stage.rename(target.path);
     } on Object catch (error) {
       if (_cancelled) return;
       if (error is AppProblem || error is PlatformException) rethrow;
       debugPrint(error.toString());
-      throw AppProblem(
-        download ? Problem.downloadFailed : Problem.importFailed,
-      );
+      throw const AppProblem(Problem.importFailed);
     } finally {
-      _client?.close(force: true);
-      _client = null;
-      if (!download && await stage.exists()) await stage.delete();
-      current = null;
+      if (await stage.exists()) await stage.delete();
+      _importingArtifact = null;
       notifyListeners();
     }
   }
 
   /// Downloads an ONNX Runtime GenAI model directory from Hugging Face using
-  /// `flutter_edge_ai`'s built-in resolver and links it under `models/onnx/`.
-  Future<void> installOnnxFromHuggingFace(ChatModel model) async {
-    final repo = model.huggingFaceRepo;
-    if (isBusy || repo == null) return;
-    current = model.weights;
-    progress = 0;
-    _cancelled = false;
-    notifyListeners();
+  /// the background download queue.
+  Future<void> installOnnxFromHuggingFace(ChatModel model) =>
+      enqueueOnnxDownload(model);
+
+  Future<void> _pumpDartQueue() async {
+    if (_pumpingDartQueue) return;
+    _pumpingDartQueue = true;
     try {
-      await edge.FlutterEdgeAi.installModel(
-            modelType: switch (model.family) {
-              ModelFamily.gemma4 => edge.ModelType.gemma4,
-              ModelFamily.gemma3 => edge.ModelType.gemmaIt,
-              ModelFamily.qwen3 => edge.ModelType.qwen3,
-              ModelFamily.qwen35 => edge.ModelType.qwen35,
-              ModelFamily.phi => edge.ModelType.general,
-              _ => edge.ModelType.general,
-            },
-            fileType: edge.ModelFileType.onnx,
-          )
-          .fromHuggingFace(repo)
-          .withProgress((p) {
-            progress = (p / 100).clamp(0.0, 1.0);
-            notifyListeners();
-          })
-          .install();
-      final manager = edge.FlutterEdgeAiPlugin.instance.modelManager;
-      final active = manager.activeInferenceModel;
-      final paths = active == null
-          ? null
-          : await manager.getModelFilePaths(active);
-      final installedPath = paths?.values.firstOrNull;
-      if (installedPath != null && !_cancelled) {
-        final marker = file(model.weights);
-        await marker.parent.create(recursive: true);
-        final sourceConfig = File(
-          '${File(installedPath).parent.path}/genai_config.json',
-        );
-        if (await sourceConfig.exists()) {
-          await marker.writeAsString(File(installedPath).parent.path);
+      while (true) {
+        final next = _queue.where(
+          (t) =>
+              !_nativeJobs.contains(t.id) &&
+              t.state != DownloadState.resolving,
+        ).firstOrNull;
+        if (next == null) break;
+        _activeDartTaskId = next.id;
+        _dartDownloadCancelled = false;
+        next.state = DownloadState.downloading;
+        notifyListeners();
+        try {
+          if (next.artifact != null) {
+            await _runDartArtifactDownload(next, next.artifact!);
+          } else if (next.onnxModel != null) {
+            await _runDartOnnxDownload(
+              next,
+              next.onnxModel!,
+              next.resolvedOnnxFiles ?? const [],
+            );
+          }
+          _queue.remove(next);
+          if (!next.completer.isCompleted) next.completer.complete();
+        } on Object catch (error) {
+          _queue.remove(next);
+          if (_dartDownloadCancelled) {
+            if (!next.completer.isCompleted) next.completer.complete();
+          } else {
+            final wrapped = error is AppProblem || error is PlatformException
+                ? error
+                : AppProblem(Problem.downloadFailed, error.toString());
+            if (wrapped is! AppProblem && wrapped is! PlatformException) {
+              debugPrint(error.toString());
+            }
+            if (!next.completer.isCompleted) {
+              next.completer.completeError(wrapped);
+            }
+          }
+        } finally {
+          _client?.close(force: true);
+          _client = null;
+          _activeDartTaskId = null;
+          notifyListeners();
         }
       }
-    } on Object catch (error) {
-      if (_cancelled) return;
-      debugPrint('ONNX download failed: $error');
-      throw AppProblem(Problem.downloadFailed, error.toString());
     } finally {
-      current = null;
+      _pumpingDartQueue = false;
+    }
+  }
+
+  Future<void> _runDartArtifactDownload(DownloadTask task, Artifact a) async {
+    final url = a.url;
+    if (url == null) throw const AppProblem(Problem.downloadFailed);
+    final target = file(a);
+    final stage = _partial(a);
+    await target.parent.create(recursive: true);
+    var offset = await stage.exists() ? await stage.length() : 0;
+    if (offset > a.bytes) {
+      await stage.delete();
+      offset = 0;
+    }
+    task.downloadedBytes = offset;
+    final space = await channel.invokeMethod<int>('space');
+    if (_dartDownloadCancelled) return;
+    if (offset != a.bytes &&
+        space != null &&
+        space < a.bytes - offset + 64 * 1024 * 1024) {
+      throw const AppProblem(Problem.notEnoughSpace);
+    }
+    if (offset != a.bytes) {
+      await _download(
+        task,
+        Uri.parse(url),
+        stage,
+        offset,
+        expectedBytes: a.bytes,
+        baseOffset: 0,
+      );
+    }
+    if (_dartDownloadCancelled) return;
+    final length = await stage.length();
+    if (_dartDownloadCancelled) return;
+    if (length < a.bytes) {
+      throw const AppProblem(Problem.downloadFailed);
+    }
+    task.state = DownloadState.verifying;
+    task.downloadedBytes = a.bytes;
+    notifyListeners();
+    final digest = await _verify(stage);
+    if (_dartDownloadCancelled) return;
+    if (digest != a.sha) {
+      await stage.delete();
+      throw const AppProblem(Problem.verificationFailed);
+    }
+    if (!_dartDownloadCancelled) await stage.rename(target.path);
+  }
+
+  Future<void> _runDartOnnxDownload(
+    DownloadTask task,
+    ChatModel model,
+    List<OnnxRemoteFile> entries,
+  ) async {
+    if (entries.isEmpty) {
+      throw const AppProblem(Problem.downloadFailed);
+    }
+    final dir = file(model.weights).parent;
+    await dir.create(recursive: true);
+    final space = await channel.invokeMethod<int>('space');
+    if (_dartDownloadCancelled) return;
+    final alreadyDone = partialBytes(model.weights);
+    if (space != null &&
+        model.weights.bytes > alreadyDone &&
+        space < model.weights.bytes - alreadyDone + 64 * 1024 * 1024) {
+      throw const AppProblem(Problem.notEnoughSpace);
+    }
+
+    var completedBytes = 0;
+    for (final entry in entries) {
+      final target = File('${dir.path}/${entry.name}');
+      if (await target.exists()) {
+        completedBytes += await target.length();
+      }
+    }
+    task.downloadedBytes = completedBytes;
+    notifyListeners();
+
+    for (final entry in entries) {
+      if (_dartDownloadCancelled) return;
+      final target = File('${dir.path}/${entry.name}');
+      if (await target.exists()) continue;
+      final stage = File('${dir.path}/${entry.name}.download');
+      final offset = await stage.exists() ? await stage.length() : 0;
+      await _download(
+        task,
+        Uri.parse(entry.url),
+        stage,
+        offset,
+        expectedBytes: 0,
+        baseOffset: completedBytes,
+      );
+      if (_dartDownloadCancelled) return;
+      await stage.rename(target.path);
+      completedBytes += await target.length();
+      task.downloadedBytes = completedBytes;
+      if (task.totalBytes < completedBytes) task.totalBytes = completedBytes;
       notifyListeners();
     }
   }
@@ -342,7 +796,7 @@ class ArtifactStore extends ChangeNotifier {
     bool embeddedVision = false,
     bool embeddedAudio = false,
   }) async {
-    if (isBusy) return null;
+    if (isImporting) return null;
     final stage = File('${root.path}/custom.import');
     importingCustom = true;
     _cancelled = false;
@@ -423,7 +877,7 @@ class ArtifactStore extends ChangeNotifier {
 
   /// Imports a companion multimodal projector (`mmproj`) GGUF for a custom GGUF model.
   Future<ChatModel?> importCustomProjector(ChatModel model) async {
-    if (isBusy || !model.isCustom || model.format != ModelFormat.gguf) {
+    if (isImporting || !model.isCustom || model.format != ModelFormat.gguf) {
       return null;
     }
     final stage = File('${root.path}/projector.import');
@@ -494,7 +948,7 @@ class ArtifactStore extends ChangeNotifier {
     String? passphrase,
     AttestationPolicy? policyOverride,
   }) async {
-    if (isBusy) return null;
+    if (isImporting) return null;
     importingCustom = true;
     _cancelled = false;
     notifyListeners();
@@ -590,7 +1044,7 @@ class ArtifactStore extends ChangeNotifier {
   }
 
   Future<void> importAdapter(ChatModel model, {String? customLabel}) async {
-    if (isBusy) return;
+    if (isImporting) return;
     if (!model.supportsLora) {
       throw const AppProblem(Problem.loraUnavailable);
     }
@@ -641,7 +1095,7 @@ class ArtifactStore extends ChangeNotifier {
   }
 
   Future<void> removeAdapter(ChatModel model, String id) async {
-    if (isBusy) return;
+    if (isImporting) return;
     final target = adapterFile(model, id);
     if (target != null) {
       await target.delete();
@@ -687,7 +1141,7 @@ class ArtifactStore extends ChangeNotifier {
   }
 
   Future<void> importDrafter(ChatModel model) async {
-    if (isBusy) return;
+    if (isImporting) return;
     if (!model.supportsExternalDrafter) {
       throw const AppProblem(Problem.drafterUnavailable);
     }
@@ -734,7 +1188,7 @@ class ArtifactStore extends ChangeNotifier {
   }
 
   Future<void> removeDrafter(ChatModel model, String id) async {
-    if (isBusy) return;
+    if (isImporting) return;
     await drafterFile(model, id)?.delete();
     notifyListeners();
   }
@@ -743,7 +1197,6 @@ class ArtifactStore extends ChangeNotifier {
     final results = _verification = ReceivePort();
     Isolate? worker;
     try {
-      progress = 1;
       notifyListeners();
       worker = await Isolate.spawn(_hashFile, (
         stage.path,
@@ -751,7 +1204,7 @@ class ArtifactStore extends ChangeNotifier {
       ), onError: results.sendPort);
       final result = await results.first;
       if (result is String) return result;
-      if (_cancelled) return null;
+      if (_dartDownloadCancelled) return null;
       throw const AppProblem(Problem.verificationFailed);
     } finally {
       worker?.kill(priority: Isolate.immediate);
@@ -760,12 +1213,20 @@ class ArtifactStore extends ChangeNotifier {
     }
   }
 
-  Future<void> _download(Artifact a, Uri url, File stage, int offset) async {
+  Future<void> _download(
+    DownloadTask task,
+    Uri url,
+    File stage,
+    int offset, {
+    required int expectedBytes,
+    required int baseOffset,
+  }) async {
     final client = _client = HttpClient()..autoUncompress = false;
     final req = await client.getUrl(url);
     if (offset > 0) req.headers.set('Range', 'bytes=$offset-');
     final response = await req.close();
     final resume =
+        offset > 0 &&
         response.statusCode == 206 &&
         response.headers.value('content-range')?.startsWith('bytes $offset-') ==
             true;
@@ -779,26 +1240,41 @@ class ArtifactStore extends ChangeNotifier {
     var tick = count;
     try {
       await for (final chunk in response) {
-        if (_cancelled) break;
+        if (_dartDownloadCancelled) break;
         count += chunk.length;
-        if (count > a.bytes) throw const AppProblem(Problem.verificationFailed);
+        if (expectedBytes > 0 && count > expectedBytes) {
+          throw const AppProblem(Problem.verificationFailed);
+        }
         await out.writeFrom(chunk);
-        if (count - tick >= 4 * 1024 * 1024) {
+        if (count - tick >= 256 * 1024) {
           tick = count;
-          progress = count / a.bytes;
+          task.downloadedBytes = baseOffset + count;
+          if (task.totalBytes < task.downloadedBytes) {
+            task.totalBytes = task.downloadedBytes;
+          }
           notifyListeners();
         }
       }
-      if (_cancelled) throw StateError('Download paused');
+      if (_dartDownloadCancelled) throw StateError('Download paused');
+      task.downloadedBytes = baseOffset + count;
+      notifyListeners();
     } finally {
       await out.close();
     }
   }
 
   Future<void> remove(ChatModel model) async {
+    if (isModelDownloading(model)) return;
     if (model.isProprietary) {
       await vault.removeProprietary(model.id);
       removeCustomModelEntry(model.id);
+      notifyListeners();
+      return;
+    }
+    if (model.format == ModelFormat.onnx) {
+      final dir = file(model.weights).parent;
+      if (await dir.exists()) await dir.delete(recursive: true);
+      if (model.isCustom) removeCustomModelEntry(model.id);
       notifyListeners();
       return;
     }
