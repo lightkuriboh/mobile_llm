@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
+
 import '../data/artifacts.dart';
 import '../data/catalog.dart';
 import '../data/chat_store.dart';
@@ -7,13 +9,31 @@ import 'llama_cpp_runtime.dart';
 import 'metrics.dart';
 import 'runtime.dart';
 
-/// Routes each model to the runtime that can read its artifacts and enriches
-/// completed measurements with live process peak RSS memory when available.
-class EngineRuntime implements ChatRuntime, MeasuredRuntime {
-  EngineRuntime(this.engines, {this.vault});
+/// Routes each model to the runtime that can read its artifacts, tracks which
+/// model is currently resident in RAM for zero-reload new chats & LoRA swaps,
+/// and enriches completed measurements with live process peak RSS memory.
+class EngineRuntime
+    implements ChatRuntime, MeasuredRuntime, ResidentModelRuntime {
+  EngineRuntime(this.engines, {this.vault}) {
+    final seen = <ResidentModelRuntime>{};
+    for (final runtime in engines.values) {
+      if (runtime case final ResidentModelRuntime resident
+          when seen.add(resident)) {
+        resident.residentModel.addListener(() {
+          if (_active == runtime) {
+            _resident.value = resident.residentModel.value;
+          }
+        });
+      }
+    }
+  }
 
   final Map<InferenceEngine, ChatRuntime> engines;
   final ProprietaryVaultService? vault;
+  final ValueNotifier<ResidentModelInfo?> _resident = ValueNotifier(null);
+  @override
+  ValueListenable<ResidentModelInfo?> get residentModel => _resident;
+
   ChatRuntime? _active;
   bool _stopped = false;
   RuntimeMetrics? _enrichedMetrics;
@@ -26,6 +46,24 @@ class EngineRuntime implements ChatRuntime, MeasuredRuntime {
         ? (runtime as MeasuredRuntime).lastMetrics
         : null;
   }
+
+  @override
+  Future<void> preload(ChatModel model, Profile profile) async {
+    _stopped = false;
+    final runtime = engines[model.engine]!;
+    if (runtime != _active) {
+      await release();
+      if (_stopped) return;
+      _active = runtime;
+    }
+    if (runtime case final ResidentModelRuntime resident) {
+      await resident.preload(model, profile);
+      _resident.value = resident.residentModel.value;
+    }
+  }
+
+  @override
+  Future<void> unload() => release();
 
   @override
   Stream<String> answer(
@@ -76,6 +114,7 @@ class EngineRuntime implements ChatRuntime, MeasuredRuntime {
     final runtime = _active;
     _active = null;
     _enrichedMetrics = null;
+    _resident.value = null;
     await runtime?.release();
   }
 }

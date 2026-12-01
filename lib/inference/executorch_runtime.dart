@@ -1,4 +1,5 @@
 import 'package:executorch_flutter/executorch_flutter.dart';
+import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
 
 import '../application/app_problem.dart';
 import '../data/artifacts.dart';
@@ -29,7 +30,8 @@ Future<ExecuTorchSession> _load(String weights, String tokenizer) async {
   );
 }
 
-class ExecuTorchRuntime implements ChatRuntime, MeasuredRuntime {
+class ExecuTorchRuntime
+    implements ChatRuntime, MeasuredRuntime, ResidentModelRuntime {
   ExecuTorchRuntime(
     this.files, {
     ExecuTorchLoader load = _load,
@@ -40,12 +42,70 @@ class ExecuTorchRuntime implements ChatRuntime, MeasuredRuntime {
   final ArtifactStore files;
   final ExecuTorchLoader _loadModel;
   final ProprietaryVaultService _vault;
+  final ValueNotifier<ResidentModelInfo?> _resident = ValueNotifier(null);
+  @override
+  ValueListenable<ResidentModelInfo?> get residentModel => _resident;
   ExecuTorchSession? _model;
   EphemeralModelHandle? _ephemeral;
   String? _modelId;
   bool _stopped = false;
   @override
   RuntimeMetrics? lastMetrics;
+
+  Future<ExecuTorchSession?> _ensureLoaded(
+    ChatModel model,
+    Profile profile,
+  ) async {
+    if (_modelId == model.id && _model != null) return _model;
+    await release();
+    if (_stopped) return null;
+    _resident.value = ResidentModelInfo(
+      modelId: model.id,
+      modelLabel: model.label,
+      engine: model.engine,
+      backend: 'xnnpack',
+      status: ResidentModelStatus.loading,
+      loadedAt: DateTime.now(),
+      contextWindow: profile.window,
+    );
+    try {
+      String weightsPath;
+      if (model.isProprietary) {
+        final handle = await _vault.openEphemeral(
+          model.id,
+          policyOverride: model.proprietaryPolicy,
+        );
+        _ephemeral = handle;
+        weightsPath = handle.procPath;
+      } else {
+        weightsPath = files.file(model.weights).path;
+      }
+      _model = await _loadModel(
+        weightsPath,
+        files.file(model.tokenizer!).path,
+      );
+      _modelId = model.id;
+      _resident.value = _resident.value?.copyWith(
+        status: ResidentModelStatus.loaded,
+      );
+      return _model;
+    } catch (_) {
+      await release();
+      rethrow;
+    }
+  }
+
+  @override
+  Future<void> preload(ChatModel model, Profile profile) async {
+    _stopped = false;
+    if (!files.ready(model)) {
+      throw const AppProblem(Problem.installModelFirst);
+    }
+    await _ensureLoaded(model, profile);
+  }
+
+  @override
+  Future<void> unload() => release();
 
   @override
   Stream<String> answer(
@@ -63,28 +123,12 @@ class ExecuTorchRuntime implements ChatRuntime, MeasuredRuntime {
     }
     if (image != null) throw const AppProblem(Problem.projectorRequired);
     if (audio != null) throw const AppProblem(Problem.audioUnavailable);
-    if (_modelId != model.id) {
-      await release();
-      if (_stopped) return;
-      String weightsPath;
-      if (model.isProprietary) {
-        final handle = await _vault.openEphemeral(
-          model.id,
-          policyOverride: model.proprietaryPolicy,
-        );
-        _ephemeral = handle;
-        weightsPath = handle.procPath;
-      } else {
-        weightsPath = files.file(model.weights).path;
-      }
-      _model = await _loadModel(
-        weightsPath,
-        files.file(model.tokenizer!).path,
-      );
-      _modelId = model.id;
-    }
-    if (_stopped) return;
-    final runner = _model!;
+    final runner = await _ensureLoaded(model, profile);
+    if (runner == null || _stopped) return;
+    _resident.value = _resident.value?.copyWith(
+      status: ResidentModelStatus.generating,
+      contextWindow: profile.window,
+    );
     runner.reset();
     if (_stopped) return;
     final prompt = formatExecuTorchPrompt(
@@ -96,38 +140,48 @@ class ExecuTorchRuntime implements ChatRuntime, MeasuredRuntime {
     final watch = Stopwatch()..start();
     double? firstTokenMs;
     var pieces = 0;
-    await for (final piece in runner.generate(
-      prompt,
-      config: GenConfig(
-        temperature: profile.temperature.clamp(0, 1).toDouble(),
-        seqLen: profile.window,
-        maxNewTokens: profile.output,
-      ),
-    )) {
-      if (_stopped) break;
-      final visible = piece
-          .replaceAll('<|im_end|>', '')
-          .replaceAll('<|endoftext|>', '')
-          .replaceAll('<|eot_id|>', '')
-          .replaceAll('<end_of_turn>', '');
-      if (visible.isNotEmpty) {
-        firstTokenMs ??= watch.elapsedMicroseconds / 1000;
-        pieces++;
-        yield visible;
+    try {
+      await for (final piece in runner.generate(
+        prompt,
+        config: GenConfig(
+          temperature: profile.temperature.clamp(0, 1).toDouble(),
+          seqLen: profile.window,
+          maxNewTokens: profile.output,
+        ),
+      )) {
+        if (_stopped) break;
+        final visible = piece
+            .replaceAll('<|im_end|>', '')
+            .replaceAll('<|endoftext|>', '')
+            .replaceAll('<|eot_id|>', '')
+            .replaceAll('<end_of_turn>', '');
+        if (visible.isNotEmpty) {
+          firstTokenMs ??= watch.elapsedMicroseconds / 1000;
+          pieces++;
+          yield visible;
+        }
       }
+      final totalMs = watch.elapsedMicroseconds / 1000;
+      final decodeMs = firstTokenMs != null && totalMs > firstTokenMs
+          ? totalMs - firstTokenMs
+          : totalMs;
+      lastMetrics = RuntimeMetrics(
+        backend: 'xnnpack',
+        outputTokens: pieces > 0 ? pieces : null,
+        engineTtftMs: firstTokenMs,
+        tokensPerSecond: pieces > 0 && decodeMs > 0
+            ? pieces * 1000 / decodeMs
+            : null,
+      );
+      if (_model != null) {
+        _resident.value = _resident.value?.copyWith(
+          status: ResidentModelStatus.loaded,
+        );
+      }
+    } catch (_) {
+      await release();
+      rethrow;
     }
-    final totalMs = watch.elapsedMicroseconds / 1000;
-    final decodeMs = firstTokenMs != null && totalMs > firstTokenMs
-        ? totalMs - firstTokenMs
-        : totalMs;
-    lastMetrics = RuntimeMetrics(
-      backend: 'xnnpack',
-      outputTokens: pieces > 0 ? pieces : null,
-      engineTtftMs: firstTokenMs,
-      tokensPerSecond: pieces > 0 && decodeMs > 0
-          ? pieces * 1000 / decodeMs
-          : null,
-    );
   }
 
   @override
@@ -141,6 +195,7 @@ class ExecuTorchRuntime implements ChatRuntime, MeasuredRuntime {
     final runner = _model;
     _model = null;
     _modelId = null;
+    _resident.value = null;
     await runner?.dispose();
     final ephemeral = _ephemeral;
     _ephemeral = null;

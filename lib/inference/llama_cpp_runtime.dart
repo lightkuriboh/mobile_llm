@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
 import 'package:llamadart/llamadart.dart' as llama;
 
 import '../application/app_problem.dart';
@@ -110,7 +111,8 @@ typedef LlamaDriverFactory = LlamaSessionDriver Function();
 /// - Instant LoRA hot-swapping with adjustable scale (`0.0..2.0`)
 /// - Multimodal Vision (`LlamaImageContent`) + Direct Audio (`LlamaAudioContent`)
 /// - Zero-plaintext-on-disk proprietary model loading via `setModelFromFileDescriptor`
-class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
+class LlamaCppRuntime
+    implements ChatRuntime, MeasuredRuntime, ResidentModelRuntime {
   LlamaCppRuntime(
     this.files, {
     LlamaDriverFactory? createDriver,
@@ -121,6 +123,9 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
   final ArtifactStore files;
   final LlamaDriverFactory _createDriver;
   final ProprietaryVaultService _vault;
+  final ValueNotifier<ResidentModelInfo?> _resident = ValueNotifier(null);
+  @override
+  ValueListenable<ResidentModelInfo?> get residentModel => _resident;
 
   LlamaSessionDriver? _driver;
   ({
@@ -213,6 +218,17 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
     if (_driver == null || _loadKey != key) {
       await release();
       if (_stopped) return null;
+      _resident.value = ResidentModelInfo(
+        modelId: model.id,
+        modelLabel: model.label,
+        engine: model.engine,
+        backend: profile.backend,
+        status: ResidentModelStatus.loading,
+        loadedAt: DateTime.now(),
+        speculativeMode: profile.effectiveSpeculativeMode,
+        kvCacheType: profile.kvCacheType,
+        contextWindow: profile.window,
+      );
       final driver = _createDriver();
       final params = _modelParams(profile, loadMtp);
       try {
@@ -248,7 +264,12 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
         _loadedProjector = null;
         _activeLoras = const [];
         _activeBackendName = _normalizeBackend(await driver.getBackendName());
+        _resident.value = _resident.value?.copyWith(
+          backend: _activeBackendName ?? profile.backend,
+          status: ResidentModelStatus.loaded,
+        );
       } catch (_) {
+        _resident.value = null;
         await driver.dispose();
         rethrow;
       }
@@ -467,6 +488,14 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
       // Hot-swap single or stacked multi-LoRAs without reloading base weights.
       await _syncLoras(driver, resolvedLoras);
       if (_stopped) return;
+      _resident.value = _resident.value?.copyWith(
+        backend: _activeBackendName ?? profile.backend,
+        status: ResidentModelStatus.generating,
+        activeLoras: activeLoraMap.keys.toList(),
+        speculativeMode: specMode,
+        kvCacheType: profile.kvCacheType,
+        contextWindow: profile.window,
+      );
 
       final messages = <llama.LlamaChatMessage>[
         if (profile.prompt.isNotEmpty)
@@ -571,11 +600,57 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
           loraId: loraSummaryId,
         );
       }
+      if (_driver != null) {
+        _resident.value = _resident.value?.copyWith(
+          status: ResidentModelStatus.loaded,
+        );
+      }
     } catch (_) {
       await release();
       rethrow;
     }
   }
+
+  @override
+  Future<void> preload(ChatModel model, Profile profile) async {
+    _stopped = false;
+    if (!files.ready(model)) {
+      throw const AppProblem(Problem.installModelFirst);
+    }
+    final activeLoraMap = profile.activeLoras;
+    final resolvedLoras = <(String path, double scale)>[];
+    for (final entry in activeLoraMap.entries) {
+      final path = files.adapterFile(model, entry.key)?.path;
+      if (path == null) throw const AppProblem(Problem.loraUnavailable);
+      resolvedLoras.add((path, entry.value));
+    }
+    final specMode = profile.effectiveSpeculativeMode;
+    final loadMtp = specMode == 'mtp' && profile.draftModelId == null;
+    try {
+      final driver = await _ensureLoaded(
+        model,
+        profile,
+        needsMedia: false,
+        loadMtp: loadMtp,
+      );
+      if (driver == null || _stopped) return;
+      await _syncLoras(driver, resolvedLoras);
+      _resident.value = _resident.value?.copyWith(
+        backend: _activeBackendName ?? profile.backend,
+        status: ResidentModelStatus.loaded,
+        activeLoras: activeLoraMap.keys.toList(),
+        speculativeMode: specMode,
+        kvCacheType: profile.kvCacheType,
+        contextWindow: profile.window,
+      );
+    } catch (_) {
+      await release();
+      rethrow;
+    }
+  }
+
+  @override
+  Future<void> unload() => release();
 
   String _normalizeBackend(String raw) {
     final lower = raw.toLowerCase();
@@ -604,6 +679,7 @@ class LlamaCppRuntime implements ChatRuntime, MeasuredRuntime {
     _activeLoras = const [];
     _tokenCountCache.clear();
     _activeBackendName = null;
+    _resident.value = null;
     await driver?.dispose();
   }
 }

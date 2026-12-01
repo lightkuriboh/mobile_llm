@@ -1,6 +1,7 @@
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, ValueNotifier, debugPrint;
 import 'package:flutter_edge_ai/flutter_edge_ai.dart' as edge;
 import 'package:flutter_edge_ai_litertlm/flutter_edge_ai_litertlm.dart';
 import 'package:flutter_edge_ai_onnx/flutter_edge_ai_onnx.dart';
@@ -24,6 +25,60 @@ typedef Exchange = ({
   String? audio,
   String answer,
 });
+
+enum ResidentModelStatus { loading, loaded, generating }
+
+class ResidentModelInfo {
+  const ResidentModelInfo({
+    required this.modelId,
+    required this.modelLabel,
+    required this.engine,
+    required this.backend,
+    required this.status,
+    required this.loadedAt,
+    this.activeLoras = const [],
+    this.speculativeMode,
+    this.kvCacheType,
+    this.contextWindow,
+  });
+
+  final String modelId;
+  final String modelLabel;
+  final InferenceEngine engine;
+  final String backend;
+  final ResidentModelStatus status;
+  final DateTime loadedAt;
+  final List<String> activeLoras;
+  final String? speculativeMode;
+  final String? kvCacheType;
+  final int? contextWindow;
+
+  ResidentModelInfo copyWith({
+    String? backend,
+    ResidentModelStatus? status,
+    List<String>? activeLoras,
+    String? speculativeMode,
+    String? kvCacheType,
+    int? contextWindow,
+  }) => ResidentModelInfo(
+    modelId: modelId,
+    modelLabel: modelLabel,
+    engine: engine,
+    backend: backend ?? this.backend,
+    status: status ?? this.status,
+    loadedAt: loadedAt,
+    activeLoras: activeLoras ?? this.activeLoras,
+    speculativeMode: speculativeMode ?? this.speculativeMode,
+    kvCacheType: kvCacheType ?? this.kvCacheType,
+    contextWindow: contextWindow ?? this.contextWindow,
+  );
+}
+
+abstract interface class ResidentModelRuntime {
+  ValueListenable<ResidentModelInfo?> get residentModel;
+  Future<void> preload(ChatModel model, Profile profile);
+  Future<void> unload();
+}
 
 abstract interface class ChatRuntime {
   Stream<String> answer(
@@ -52,7 +107,8 @@ typedef ModelLoader =
 /// Reuses warm sessions across turns whenever model, settings, capabilities,
 /// and retained history prefix match — eliminating redundant history & image
 /// re-prefill on warm turns.
-class LocalRuntime implements ChatRuntime, MeasuredRuntime {
+class LocalRuntime
+    implements ChatRuntime, MeasuredRuntime, ResidentModelRuntime {
   LocalRuntime(
     this.files, {
     ModelLoader? loadModel,
@@ -64,6 +120,9 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
   late final ModelLoader _loadModel;
   final ArtifactStore files;
   final ProprietaryVaultService _vault;
+  final ValueNotifier<ResidentModelInfo?> _resident = ValueNotifier(null);
+  @override
+  ValueListenable<ResidentModelInfo?> get residentModel => _resident;
   edge.InferenceModel? _model;
   edge.InferenceChat? _chat;
   EphemeralModelHandle? _ephemeral;
@@ -126,17 +185,8 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
       _ephemeral = handle;
       modelPath = handle.procPath;
     } else if (model.format == ModelFormat.onnx) {
-      final marker = files.file(model.weights);
-      final content = (await marker.readAsString()).trim();
-      final dir = Directory(content).existsSync()
-          ? Directory(content)
-          : marker.parent;
-      final onnxFile = dir
-          .listSync()
-          .whereType<File>()
-          .where((f) => f.path.endsWith('.onnx'))
-          .firstOrNull;
-      modelPath = onnxFile?.path ?? '${dir.path}/genai_config.json';
+      final configFile = files.file(model.weights);
+      modelPath = configFile.path;
     } else {
       modelPath = files.file(model.weights).path;
     }
@@ -182,6 +232,82 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
   }
 
   @override
+  Future<void> preload(ChatModel model, Profile profile) async {
+    _stopped = false;
+    if (!files.ready(model)) {
+      throw const AppProblem(Problem.installModelFirst);
+    }
+    final loraId = profile.loraId;
+    final loraPath = loraId == null
+        ? null
+        : files.adapterFile(model, loraId)?.path;
+    if (loraId != null && loraPath == null) {
+      throw const AppProblem(Problem.loraUnavailable);
+    }
+    _resident.value = ResidentModelInfo(
+      modelId: model.id,
+      modelLabel: model.label,
+      engine: model.engine,
+      backend: model.format == ModelFormat.onnx ? 'ort' : profile.backend,
+      status: ResidentModelStatus.loading,
+      loadedAt: DateTime.now(),
+      activeLoras: loraId == null ? const [] : [loraId],
+      speculativeMode: model.supportsMtp
+          ? profile.effectiveSpeculativeMode
+          : null,
+      contextWindow: profile.window,
+    );
+    try {
+      final chat = await _openOrReuseChat(
+        model,
+        profile,
+        model.embeddedVision,
+        model.embeddedAudio,
+        loraPath,
+        null,
+      );
+      if (chat == null || _stopped) {
+        _resident.value = null;
+        return;
+      }
+      _resident.value =
+          (_resident.value ??
+                  ResidentModelInfo(
+                    modelId: model.id,
+                    modelLabel: model.label,
+                    engine: model.engine,
+                    backend:
+                        backend ??
+                        (model.format == ModelFormat.onnx
+                            ? 'ort'
+                            : profile.backend),
+                    status: ResidentModelStatus.loaded,
+                    loadedAt: DateTime.now(),
+                    contextWindow: profile.window,
+                  ))
+              .copyWith(
+                backend:
+                    backend ??
+                    (model.format == ModelFormat.onnx
+                        ? 'ort'
+                        : profile.backend),
+                status: ResidentModelStatus.loaded,
+                activeLoras: loraId == null ? const [] : [loraId],
+                speculativeMode: model.supportsMtp
+                    ? profile.effectiveSpeculativeMode
+                    : null,
+                contextWindow: profile.window,
+              );
+    } catch (_) {
+      await release();
+      rethrow;
+    }
+  }
+
+  @override
+  Future<void> unload() => release();
+
+  @override
   Future<void> release() async {
     try {
       await _closeChat();
@@ -189,6 +315,7 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
       final model = _model;
       _model = null;
       _key = null;
+      _resident.value = null;
       await model?.close();
       final ephemeral = _ephemeral;
       _ephemeral = null;
@@ -259,8 +386,27 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
     if (_key != key) {
       await release();
       if (_stopped) return null;
+      _resident.value = ResidentModelInfo(
+        modelId: model.id,
+        modelLabel: model.label,
+        engine: model.engine,
+        backend: model.format == ModelFormat.onnx ? 'ort' : profile.backend,
+        status: ResidentModelStatus.loading,
+        loadedAt: DateTime.now(),
+        activeLoras: profile.loraId == null ? const [] : [profile.loraId!],
+        speculativeMode: model.supportsMtp
+            ? profile.effectiveSpeculativeMode
+            : null,
+        contextWindow: profile.window,
+      );
       _model = await _loadModel(model, profile, vision, audio);
       _key = key;
+      _resident.value = _resident.value?.copyWith(
+        backend:
+            backend ??
+            (model.format == ModelFormat.onnx ? 'ort' : profile.backend),
+        status: ResidentModelStatus.loaded,
+      );
     }
     if (_stopped) return null;
     if (_chat != null &&
@@ -330,6 +476,29 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
             _key?.audio == true &&
             files.audio(model) &&
             history.any((turn) => turn.audio != null));
+    final coldLoad =
+        _model == null ||
+        _key?.model != model.id ||
+        _key?.window != profile.window ||
+        _key?.backend != profile.backend ||
+        _key?.vision != startWithVision ||
+        _key?.audio != startWithAudio ||
+        _key?.mtp != model.mtpRequest(profile.isSpeculativeActive);
+    if (coldLoad) {
+      _resident.value = ResidentModelInfo(
+        modelId: model.id,
+        modelLabel: model.label,
+        engine: model.engine,
+        backend: model.format == ModelFormat.onnx ? 'ort' : profile.backend,
+        status: ResidentModelStatus.loading,
+        loadedAt: DateTime.now(),
+        activeLoras: loraId == null ? const [] : [loraId],
+        speculativeMode: model.supportsMtp
+            ? profile.effectiveSpeculativeMode
+            : null,
+        contextWindow: profile.window,
+      );
+    }
     try {
       var chat = await _openOrReuseChat(
         model,
@@ -340,6 +509,34 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
         history,
       );
       if (chat == null || _stopped) return;
+      _resident.value =
+          (_resident.value ??
+                  ResidentModelInfo(
+                    modelId: model.id,
+                    modelLabel: model.label,
+                    engine: model.engine,
+                    backend:
+                        backend ??
+                        (model.format == ModelFormat.onnx
+                            ? 'ort'
+                            : profile.backend),
+                    status: ResidentModelStatus.generating,
+                    loadedAt: DateTime.now(),
+                    contextWindow: profile.window,
+                  ))
+              .copyWith(
+                backend:
+                    backend ??
+                    (model.format == ModelFormat.onnx
+                        ? 'ort'
+                        : profile.backend),
+                status: ResidentModelStatus.generating,
+                activeLoras: loraId == null ? const [] : [loraId],
+                speculativeMode: model.supportsMtp
+                    ? profile.effectiveSpeculativeMode
+                    : null,
+                contextWindow: profile.window,
+              );
       var remaining =
           profile.window -
           profile.output -
@@ -453,6 +650,11 @@ class LocalRuntime implements ChatRuntime, MeasuredRuntime {
               ? profile.effectiveSpeculativeMode
               : null,
           loraId: loraId,
+        );
+      }
+      if (_model != null) {
+        _resident.value = _resident.value?.copyWith(
+          status: ResidentModelStatus.loaded,
         );
       }
     } catch (_) {
