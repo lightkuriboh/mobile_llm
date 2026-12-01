@@ -76,3 +76,15 @@ Verified on `Pixel_10a` AVD (API 37, `arm64-v8a` translated on `x86_64`, 5.7 GiB
 - **KV cache precision A/B (`Qwen3 0.6B · Q8_0`)**: `F16` = `9.11 tok/s` (`TTFT 1421 ms`, `KV 31`), `Q8_0` = `8.55 tok/s` (exact output parity), `Q4_0` = `8.84 tok/s`.
 - **Core-aware CPU thread scaling sweep (`SmolLM2 135M (Proprietary Vault)`, optimized `ROR3_LUT` + `Os.ftruncate` + heap zeroization)**: `1 thread` = `7.28 tok/s` (`16.7 s`, `644 MB`), `2 threads` = `11.32 tok/s` (`10.5 s`, `651 MB`), `4 threads` = `10.70 tok/s` (`9.6 s`, `651 MB`), `Auto` = `11.63 tok/s` (`8.7 s`, `TTFT 3135 ms`, `661 MB`) with 0 logcat errors.
 - **Pass 2 automated gates**: `flutter analyze` (0 issues), `flutter test --coverage` (65/65 passed), `python3 tool/check_coverage.py` (91.15%, ≥ 90% required).
+
+### Pass 3 live verification (2 December 2026, `156.3 MB` arm64 release APK on `Pixel_10a`, API 36)
+
+- **Schema v4 → v5 live upgrade**: In-place `adb install -r` preserved all prior chats, custom models (`smollm2-360m`), and proprietary vault entries (`SmolLM2 135M`) with 0 exceptions.
+- **Background Foreground Service & Download Queue**:
+  - Verified `Qwen2.5 0.5B · ONNX INT4` resolved via `OnnxHuggingFaceResolver` and streamed inside `ModelDownloadService` (`isForeground=true`, `foregroundId=4107`, `types=dataSync`, `channel=pocket_model_downloads`, `PARTIAL_WAKE_LOCK 'PocketChat:ModelDownload'`, `isFrozen=false`) while app was sent to Home (`KEYCODE_HOME`) and screen turned off (`KEYCODE_POWER`).
+  - Verified multi-item **Download queue (2)** (`Gemma 4 E2B · Q2_K_P · Weights` + queued `#2` `Image projector`) with live Models tab badge (`2`), non-blocking UI, and clean service teardown on cancel.
+- **Gemma 4 Q4_K_P catalog**: Confirmed `Gemma 4 E2B · Q4_K_P` (`3.21 GiB`) and `Gemma 4 E4B · Q4_K_P` (`5.00 GiB`) appear under `HauhauCS Aggressive · llama.cpp`.
+- **Copiable Formatted & Raw Chat Text**: Verified selectable `FormattedMessageText` and one-tap **Copy** + **Copy raw** actions on both user input bubbles and assistant output bubbles with `"Copied to clipboard."` feedback.
+- **Persistent In-Memory Model Manager**: Preloaded `SmolLM2 135M (Proprietary Vault)` from the RAM manager sheet (`App RAM: 363 MB → 615 MB`, `Device RAM left: 1.82 GB → 1.67 GB / 3.82 GB`), confirmed model stayed resident across **New conversation** (`CPU · 19.4 tok/s · TTFT 1707 ms · 648 MB · 25.0°C` with zero reload), and verified **Unload** reset state cleanly to `No model in RAM`.
+- **System Health Overtime Visualization (History)**: Opened **System health** directly from the **History** tab on the newly completed chat and verified live overtime curves and summary cards (`App RAM: 644 MB peak / 637 MB avg`, `Device RAM left: 1.59 GB min / 3.82 GB total`, `CPU: 99.3% peak / 81.0% avg`, `Thermal: 25.0°C NONE`, `Pixel TPU` detected on `Pixel_10a` with honest `N/A` SELinux note).
+- **Pass 3 automated gates**: `flutter analyze --no-fatal-infos` (0 errors/warnings), `flutter test --coverage` (78/78 passed), `python3 tool/check_coverage.py` (91.15%, ≥ 90% required).

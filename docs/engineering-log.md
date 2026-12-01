@@ -119,3 +119,48 @@ Strictly scoped to proprietary `.pmllm` sideloaded models; catalog and open cust
 | `CPU Auto` | **8708** | **3135** | **11.63** | 661 | NONE (25.0°C) |
 
 - **Pass 2 Quality Gates**: `flutter analyze` (**0 issues**), `flutter test --coverage` (**65/65 passed**), `python3 tool/check_coverage.py` (**3634/3987 = 91.15%**, ≥ 90% required), `flutter build apk --release --target-platform android-arm64` (**156.5 MB**), live emulator logcat (**0 exceptions**).
+
+---
+
+## Pass 3 — Background Downloads, Queue, Q4/ONNX Fixes, Copy UX, Persistent RAM Manager & System Health Charts (2 December 2026)
+
+### 1. Android Foreground Background Download Service & Non-Blocking Download Queue
+- **Root cause**: Dart-side `HttpClient` downloads ran inside the Activity isolate without an Android Foreground Service, WakeLock, or WifiLock, causing the OS to pause/kill transfers on screen-off or app switch. Meanwhile `ArtifactStore.isBusy` locked every other model card and navigation tab during downloads.
+- **Native service (`android/app/src/main/kotlin/dev/localchat/mobile_llm_app/ModelDownloadService.kt`)**:
+  - Declared `<service android:name=".ModelDownloadService" android:foregroundServiceType="dataSync" android:exported="false" />` with `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `POST_NOTIFICATIONS`, and `WAKE_LOCK`.
+  - Maintains a native FIFO `ConcurrentLinkedQueue<DownloadJob>` on a dedicated worker thread, holding a partial `PowerManager.PARTIAL_WAKE_LOCK` (`PocketChat:ModelDownload`) + `WifiManager.WIFI_MODE_FULL_LOW_LATENCY` lock only while transfers are active.
+  - Supports multi-redirect HTTP `Range` resume (handling Hugging Face CDN `302` redirects explicitly), native SHA-256 verification, atomic rename, multi-file ONNX directory manifests, and a low-priority silent progress notification with a Cancel action (`pocket_model_downloads` channel).
+  - Bridges `enqueueDownload`, `cancelDownload`, `cancelAllDownloads`, `downloadStatus`, and `downloadEvent` callbacks through `MainActivity.kt` (`pocket/files`).
+- **Dart queue & UI (`lib/data/artifacts.dart`, `lib/ui/models.dart`, `lib/main.dart`)**:
+  - Separated `isImporting` (blocking SAF picker/copy) from `isDownloading` (`_queue.isNotEmpty`), introducing `DownloadTask`, `enqueueDownload`, `enqueueOnnxDownload`, `cancelDownload`, `cancelAllDownloads`, and `syncNativeDownloads` (with full Dart `HttpClient` fallback on host/non-Android).
+  - Added the **Download queue** banner card in `ModelsView` (active progress bar, background notice, `#2..#N` queued rows with individual remove buttons, **Cancel all**) and a live queue count `Badge` on the **Models** navigation tab. Other models, Chat, History, and Settings are never greyed out while downloading.
+
+### 2. Gemma 4 E2B & E4B Q4_K_P Options + ONNX Download Fix
+- **Catalog (`lib/data/catalog.dart`)**:
+  - Added `e2bQ4` (`Gemma 4 E2B · Q4_K_P`, `3,450,277,824 B`, SHA-256 `aa866c1e...c21d`) and `e4bQ4` (`Gemma 4 E4B · Q4_K_P`, `5,369,246,688 B`, SHA-256 `05146429...2486`) from `HauhauCS Aggressive`, sharing `e2bVision` and `e4bVision`.
+- **ONNX download root cause & fix (`lib/data/catalog.dart`, `lib/data/artifacts.dart`, `lib/inference/runtime.dart`)**:
+  - Previous `installOnnxFromHuggingFace()` failed because `FlutterEdgeAi.installModel(...).fromHuggingFace(repo)` ran before `FlutterEdgeAi.initialize(...)` registered `OnnxEngine`, and `qwen25Onnx` referenced `onnx-community/Qwen2.5-0.5B-Instruct-ONNX-GQA` (which lacks `genai_config.json`).
+  - Updated `qwen25Onnx` to `xiaoyao9184/Qwen2.5-0.5B-Instruct-onnx-genai` (`877,989,556 B`) and `phi4MiniOnnx` size to `4,930,563,630 B`.
+  - Resolved ONNX file trees directly via `OnnxHuggingFaceResolver().resolve(repo)` (injectable seam for offline unit tests), ordering `genai_config.json` **last** through the unified background queue so partial ONNX installs never appear ready, and passing `files.file(model.weights).path` (`<dir>/genai_config.json`) to `LocalRuntime._loadNativeModel()`.
+
+### 3. Copiable Formatted & Raw Chat Text (Input & Output)
+- **Markdown renderer & plain-text extractor (`lib/ui/formatted_message.dart`)**:
+  - `FormattedMessageText` renders headings, bullets, fenced/inline code, bold/italic/strikethrough, and `<think>` blocks using `SelectableText.rich` for direct drag-selection on BOTH user input bubbles and assistant output bubbles.
+  - `formattedPlainText(raw)` strips Markdown syntax and `<think>` tags to match rendered display text.
+- **Chat UX (`lib/main.dart`)**: Added compact **Copy** (formatted plain text) and **Copy raw** (verbatim raw text) actions on BOTH user input bubbles and assistant replies, with localized SnackBar confirmations.
+
+### 4. Persistent In-Memory Model Manager
+- **Runtime lifecycle (`lib/inference/runtime.dart`, `llama_cpp_runtime.dart`, `executorch_runtime.dart`, `engine_runtime.dart`)**:
+  - Added `ResidentModelStatus` (`loading` / `loaded` / `generating`), `ResidentModelInfo`, and `ResidentModelRuntime` (`residentModel` `ValueListenable`, `preload(model, profile)`, `unload()`).
+  - Models remain hot in RAM across **New conversation** resets (ready for instant replies and zero-reload LoRA hot-swapping); Chat status now shows `"Generating…"` rather than `"Opening model…"` whenever the target model is already resident.
+- **Management UI (`lib/ui/memory_manager.dart`, `lib/ui/models.dart`, `lib/main.dart`)**:
+  - Added live **In RAM** status chip in the Chat quick control bar opening `showMemoryManagerSheet`, pinned `ResidentModelCard` in **Models** (showing active model, engine/backend/KV/context/LoRA chips, live App RAM vs. Device RAM left, **Unload**, **Switch in RAM**), plus per-card **Load into RAM / Unload** buttons on all installed models.
+
+### 5. Low-Overhead System Health Telemetry & History-Viewable Overtime Charts
+- **Native sampler (`android/app/src/main/kotlin/dev/localchat/mobile_llm_app/SystemHealthMonitor.kt`, `pocket/health`)**:
+  - Captures on-demand point snapshots (`appRssMb`, `peakRssMb`, `deviceUsedRamMb`, `deviceAvailRamMb`, `deviceTotalRamMb`, `cpuPercent` via `/proc/stat` or SELinux-safe core-normalized `/proc/self/stat`, read-only GPU sysfs/devfreq probes, Google Pixel Tensor EdgeTPU detection & sysfs probe, `thermalStatus`, `batteryTempC`). Never fabricates restricted counters (`null` → `N/A`).
+- **Recorder & Schema v5 (`lib/inference/system_health.dart`, `lib/data/chat_store.dart`, `lib/application/conversation.dart`)**:
+  - `SystemHealthService` records at 500 ms intervals **only** during active inference with zero UI redraws during generation; `ChatStore` schema v5 idempotently adds `inference_runs.health_samples TEXT` and exposes `chatHealthHistory(chatId)`.
+- **Overtime Visualizer (`lib/ui/system_health_view.dart`, `lib/main.dart`, `lib/ui/inference_stats.dart`)**:
+  - Custom Material 3 `CustomPainter` multi-series charts for **RAM usage over time (MB)** (App RAM + Device RAM left) and **CPU / GPU / TPU load over time (%)** (including Google Pixel TPU series when applicable), turn-selector chips, summary KPI cards, and JSON export — accessible from every **History** chat row, the active **Chat** AppBar/telemetry pill, and **Inference statistics**.
+- **Pass 3 Quality Gates**: `flutter analyze --no-fatal-infos` (**0 errors/warnings**), `flutter test --coverage` (**78/78 passed**), `python3 tool/check_coverage.py` (**4963/5445 = 91.15%**, ≥ 90% required), arm64 release APK (**156.3 MB**), live `Pixel_10a` emulator E2E (**0 app exceptions**).
