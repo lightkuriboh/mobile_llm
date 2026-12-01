@@ -1,8 +1,11 @@
 package dev.localchat.mobile_llm_app
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.StatFs
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -18,18 +21,87 @@ class MainActivity : FlutterActivity() {
     private lateinit var files: MethodChannel
     private lateinit var speech: SpeechBridge
     private lateinit var vault: ProprietaryVault
+    private lateinit var health: SystemHealthMonitor
     private class InvalidArtifact : Exception()
     private var picking: MethodChannel.Result? = null
+    private var askedNotificationPermission = false
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (askedNotificationPermission || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return
+        }
+        askedNotificationPermission = true
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 793)
+        }
+    }
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
         val messenger = engine.dartExecutor.binaryMessenger
         speech = SpeechBridge(this).also { it.register(messenger) }
         vault = ProprietaryVault(this).also { it.register(messenger) }
+        health = SystemHealthMonitor(this).also { it.register(messenger) }
         files = MethodChannel(messenger, "pocket/files")
+        ModelDownloadService.listener = { event ->
+            runOnUiThread {
+                runCatching { files.invokeMethod("downloadEvent", event) }
+            }
+        }
         files.setMethodCallHandler { call, result ->
             when (call.method) {
                 "space" -> result.success(StatFs(filesDir.path).availableBytes)
+                "enqueueDownload" -> {
+                    val id = call.argument<String>("id")
+                    val label = call.argument<String>("label") ?: id ?: "Model"
+                    val totalBytes = call.argument<Number>("totalBytes")?.toLong() ?: 0L
+                    val rootDir = call.argument<String>("rootDir") ?: filesDir.path
+                    @Suppress("UNCHECKED_CAST")
+                    val rawFiles = call.argument<List<Map<String, Any?>>>("files")
+                    if (id.isNullOrBlank() || rawFiles.isNullOrEmpty()) {
+                        result.error("downloadFailed", "Invalid download job payload", null)
+                        return@setMethodCallHandler
+                    }
+                    val specs = rawFiles.mapNotNull { entry ->
+                        val url = entry["url"] as? String ?: return@mapNotNull null
+                        val stagePath = entry["stagePath"] as? String ?: return@mapNotNull null
+                        val targetPath = entry["targetPath"] as? String ?: return@mapNotNull null
+                        val expectedBytes = (entry["expectedBytes"] as? Number)?.toLong() ?: 0L
+                        val expectedSha = entry["expectedSha"] as? String
+                        ModelDownloadService.FileSpec(
+                            url = url,
+                            stagePath = stagePath,
+                            targetPath = targetPath,
+                            expectedBytes = expectedBytes,
+                            expectedSha = expectedSha,
+                        )
+                    }
+                    if (specs.isEmpty()) {
+                        result.error("downloadFailed", "Empty download file list", null)
+                        return@setMethodCallHandler
+                    }
+                    requestNotificationPermissionIfNeeded()
+                    ModelDownloadService.enqueue(
+                        applicationContext,
+                        ModelDownloadService.DownloadJob(
+                            id = id,
+                            label = label,
+                            totalBytes = totalBytes,
+                            files = specs,
+                            rootDir = rootDir,
+                        ),
+                    )
+                    result.success(true)
+                }
+                "cancelDownload" -> {
+                    ModelDownloadService.cancelJob(call.argument<String>("id"))
+                    result.success(null)
+                }
+                "cancelAllDownloads" -> {
+                    ModelDownloadService.cancelAll()
+                    result.success(null)
+                }
+                "downloadStatus" -> result.success(ModelDownloadService.snapshot())
                 "pick" -> {
                     if (picking != null) { result.error("busy", "Picker already open", null); return@setMethodCallHandler }
                     picking = result
@@ -120,6 +192,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        ModelDownloadService.listener = null
         if (::speech.isInitialized) speech.dispose()
         if (::vault.isInitialized) vault.dispose()
         worker.shutdownNow()

@@ -4,7 +4,14 @@ import 'package:characters/characters.dart';
 import 'package:drift/drift.dart';
 
 import '../inference/metrics.dart';
+import '../inference/system_health.dart';
 import 'catalog.dart';
+
+typedef ChatHealthTurn = ({
+  int turnId,
+  String question,
+  InferenceRun run,
+});
 
 class Profile {
   final String prompt, backend;
@@ -201,7 +208,7 @@ class ChatStore extends GeneratedDatabase {
   }
 
   @override
-  int get schemaVersion => 4;
+  int get schemaVersion => 5;
   @override
   Iterable<TableInfo<Table, Object?>> get allTables => const [];
   @override
@@ -261,6 +268,9 @@ class ChatStore extends GeneratedDatabase {
         await _addColumnIfMissing('inference_runs', 'peak_rss_mb', 'REAL');
         await _createCustomModels();
       }
+      if (from < 5) {
+        await _addColumnIfMissing('inference_runs', 'health_samples', 'TEXT');
+      }
     },
     beforeOpen: (_) async {
       await customStatement('PRAGMA foreign_keys = ON');
@@ -288,7 +298,8 @@ class ChatStore extends GeneratedDatabase {
     'ttft_ms REAL, native_ttft_ms REAL, prefill_ms REAL, tokens_per_second REAL, '
     'input_tokens INTEGER, output_tokens INTEGER, mtp_requested INTEGER, '
     'speculative_mode TEXT, draft_tokens INTEGER, accepted_draft_tokens INTEGER, '
-    'lora_id TEXT, cached_prompt_tokens INTEGER, peak_rss_mb REAL)',
+    'lora_id TEXT, cached_prompt_tokens INTEGER, peak_rss_mb REAL, '
+    'health_samples TEXT)',
   );
 
   Future<void> _createCustomModels() => customStatement(
@@ -334,13 +345,16 @@ class ChatStore extends GeneratedDatabase {
     );
     if (changed == 0 || run == null) return;
     final metrics = run.metrics;
+    final encodedHealth = run.healthSamples.isEmpty
+        ? null
+        : HealthSample.encodeList(run.healthSamples);
     await customStatement(
       'INSERT INTO inference_runs('
       'attempt, started, model, engine, preferred_backend, backend, '
       'elapsed_ms, ttft_ms, native_ttft_ms, prefill_ms, tokens_per_second, '
       'input_tokens, output_tokens, mtp_requested, speculative_mode, '
       'draft_tokens, accepted_draft_tokens, lora_id, cached_prompt_tokens, '
-      'peak_rss_mb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      'peak_rss_mb, health_samples) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
       [
         attempt,
         run.startedAt.millisecondsSinceEpoch,
@@ -366,46 +380,70 @@ class ChatStore extends GeneratedDatabase {
         run.loraId ?? metrics.loraId,
         metrics.cachedPromptTokens,
         metrics.peakRssMb,
+        encodedHealth,
       ],
     );
   });
+
+  InferenceRun _readRunRow(QueryRow row) => InferenceRun(
+    model: row.read('model'),
+    engine: row.read('engine'),
+    preferredBackend: row.read('preferred_backend'),
+    startedAt: DateTime.fromMillisecondsSinceEpoch(row.read('started')),
+    status: row.read('status'),
+    elapsedMs: row.read('elapsed_ms'),
+    ttftMs: row.readNullable('ttft_ms'),
+    mtpRequested: switch (row.readNullable<int>('mtp_requested')) {
+      1 => true,
+      0 => false,
+      _ => null,
+    },
+    speculativeMode: row.readNullable('speculative_mode'),
+    loraId: row.readNullable('lora_id'),
+    metrics: RuntimeMetrics(
+      backend: row.readNullable('backend'),
+      inputTokens: row.readNullable('input_tokens'),
+      cachedPromptTokens: row.readNullable('cached_prompt_tokens'),
+      outputTokens: row.readNullable('output_tokens'),
+      prefillMs: row.readNullable('prefill_ms'),
+      engineTtftMs: row.readNullable('native_ttft_ms'),
+      tokensPerSecond: row.readNullable('tokens_per_second'),
+      speculativeMode: row.readNullable('speculative_mode'),
+      draftTokens: row.readNullable('draft_tokens'),
+      acceptedDraftTokens: row.readNullable('accepted_draft_tokens'),
+      loraId: row.readNullable('lora_id'),
+      peakRssMb: row.readNullable('peak_rss_mb'),
+    ),
+    healthSamples: HealthSample.decodeList(
+      row.readNullable<String>('health_samples'),
+    ),
+  );
 
   Future<List<InferenceRun>> inferenceRuns() async {
     final rows = await customSelect(
       'SELECT r.*, a.status FROM inference_runs r '
       'JOIN attempts a ON r.attempt = a.id ORDER BY r.started DESC, r.attempt DESC',
     ).get();
+    return [for (final row in rows) _readRunRow(row)];
+  }
+
+  /// Returns all recorded inference runs (and their system-health time series)
+  /// belonging to [chatId], ordered chronologically by turn.
+  Future<List<ChatHealthTurn>> chatHealthHistory(int chatId) async {
+    final rows = await customSelect(
+      'SELECT t.id AS turn_id, t.question, r.*, a.status '
+      'FROM turns t '
+      'JOIN attempts a ON a.turn = t.id '
+      'JOIN inference_runs r ON r.attempt = a.id '
+      'WHERE t.chat = ? ORDER BY t.id ASC, a.id ASC',
+      variables: [Variable(chatId)],
+    ).get();
     return [
       for (final row in rows)
-        InferenceRun(
-          model: row.read('model'),
-          engine: row.read('engine'),
-          preferredBackend: row.read('preferred_backend'),
-          startedAt: DateTime.fromMillisecondsSinceEpoch(row.read('started')),
-          status: row.read('status'),
-          elapsedMs: row.read('elapsed_ms'),
-          ttftMs: row.readNullable('ttft_ms'),
-          mtpRequested: switch (row.readNullable<int>('mtp_requested')) {
-            1 => true,
-            0 => false,
-            _ => null,
-          },
-          speculativeMode: row.readNullable('speculative_mode'),
-          loraId: row.readNullable('lora_id'),
-          metrics: RuntimeMetrics(
-            backend: row.readNullable('backend'),
-            inputTokens: row.readNullable('input_tokens'),
-            cachedPromptTokens: row.readNullable('cached_prompt_tokens'),
-            outputTokens: row.readNullable('output_tokens'),
-            prefillMs: row.readNullable('prefill_ms'),
-            engineTtftMs: row.readNullable('native_ttft_ms'),
-            tokensPerSecond: row.readNullable('tokens_per_second'),
-            speculativeMode: row.readNullable('speculative_mode'),
-            draftTokens: row.readNullable('draft_tokens'),
-            acceptedDraftTokens: row.readNullable('accepted_draft_tokens'),
-            loraId: row.readNullable('lora_id'),
-            peakRssMb: row.readNullable('peak_rss_mb'),
-          ),
+        (
+          turnId: row.read<int>('turn_id'),
+          question: row.read<String>('question'),
+          run: _readRunRow(row),
         ),
     ];
   }

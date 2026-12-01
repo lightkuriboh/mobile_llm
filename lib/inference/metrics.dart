@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'system_health.dart';
+
 class RuntimeMetrics {
   const RuntimeMetrics({
     this.backend,
@@ -85,6 +87,7 @@ class InferenceRun {
     this.speculativeMode,
     this.loraId,
     this.metrics = const RuntimeMetrics(),
+    this.healthSamples = const [],
   });
 
   final String model, engine, preferredBackend, status;
@@ -95,6 +98,7 @@ class InferenceRun {
   final String? speculativeMode;
   final String? loraId;
   final RuntimeMetrics metrics;
+  final List<HealthSample> healthSamples;
 
   Map<String, Object?> toJson() => {
     'model': model,
@@ -120,6 +124,8 @@ class InferenceRun {
     'peakRssMb': metrics.peakRssMb,
     if (metrics.thermalStatus != null) 'thermalStatus': metrics.thermalStatus,
     if (metrics.batteryTempC != null) 'batteryTempC': metrics.batteryTempC,
+    if (healthSamples.isNotEmpty)
+      'healthSamples': [for (final s in healthSamples) s.toJson()],
   };
 
   static const csvHeader =

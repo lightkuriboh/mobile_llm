@@ -4,12 +4,19 @@ import '../data/chat_store.dart';
 import '../data/catalog.dart';
 import '../inference/runtime.dart';
 import '../inference/metrics.dart';
+import '../inference/system_health.dart';
 import 'app_problem.dart';
 
 class ConversationController extends ChangeNotifier {
-  ConversationController(this.store, this.runtime);
+  ConversationController(
+    this.store,
+    this.runtime, {
+    SystemHealthService? healthService,
+  }) : _healthService = healthService ?? const SystemHealthService();
+
   final ChatStore store;
   final ChatRuntime runtime;
+  final SystemHealthService _healthService;
   bool busy = false, stopping = false;
   String live = '';
   InferenceRun? lastRun;
@@ -42,7 +49,9 @@ class ConversationController extends ChangeNotifier {
     final startedAt = DateTime.now();
     final elapsed = Stopwatch();
     double? ttftMs;
-    InferenceRun? run(String status) {
+    SystemHealthSession? healthSession;
+    List<HealthSample> healthSamples = const [];
+    InferenceRun? run(String status, List<HealthSample> samples) {
       if (!elapsed.isRunning) return null;
       final source = runtime;
       final metrics = status == 'complete' && source is MeasuredRuntime
@@ -64,6 +73,7 @@ class ConversationController extends ChangeNotifier {
         elapsedMs: elapsed.elapsedMicroseconds / 1000,
         ttftMs: ttftMs,
         metrics: metrics ?? const RuntimeMetrics(),
+        healthSamples: samples,
       );
     }
 
@@ -96,6 +106,7 @@ class ConversationController extends ChangeNotifier {
       await onSaved(pair.$1);
       final timer = Stopwatch()..start();
       if (!stopping) {
+        healthSession = await _healthService.startSession();
         elapsed.start();
         await for (final delta in runtime.answer(
           model,
@@ -118,14 +129,22 @@ class ConversationController extends ChangeNotifier {
           }
         }
       }
+      if (healthSession != null) {
+        healthSamples = await healthSession.finish();
+        healthSession = null;
+      }
       if (!stopping && live.trim().isEmpty) {
         throw const AppProblem(Problem.emptyAnswer);
       }
       final status = stopping ? 'stopped' : 'complete';
-      final completedRun = run(status);
+      final completedRun = run(status, healthSamples);
       lastRun = completedRun;
       await store.finish(attempt, live, status, run: completedRun);
     } catch (e) {
+      if (healthSession != null) {
+        healthSamples = await healthSession.finish();
+        healthSession = null;
+      }
       if (attempt == null) rethrow;
       if (!stopping && e is! AppProblem) debugPrint(e.toString());
       final status = stopping ? 'stopped' : 'failed';
@@ -138,9 +157,12 @@ class ConversationController extends ChangeNotifier {
         status,
         error: e is AppProblem && !stopping ? e.code.name : null,
         errorDetail: detail,
-        run: run(status),
+        run: run(status, healthSamples),
       );
     } finally {
+      if (healthSession != null) {
+        await healthSession.finish();
+      }
       busy = false;
       notifyListeners();
     }
