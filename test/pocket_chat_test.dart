@@ -88,8 +88,8 @@ class Harness {
   Future<void> settle() async {
     // File operations and SQLite futures must complete outside the fake clock.
     await tester.runAsync(() async {
-      for (var frame = 0; frame < 6; frame++) {
-        await Future<void>.delayed(const Duration(milliseconds: 6));
+      for (var frame = 0; frame < 20; frame++) {
+        await Future<void>.delayed(const Duration(milliseconds: 12));
         await tester.pump();
       }
     });
