@@ -8,6 +8,7 @@ import '../data/catalog.dart';
 import '../data/chat_store.dart';
 import '../inference/metrics.dart';
 import '../l10n/app_localizations.dart';
+import 'system_health_view.dart';
 
 class InferenceStatsView extends StatefulWidget {
   const InferenceStatsView({
@@ -195,6 +196,44 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
                                   dense: true,
                                   title: Text(label(measure)),
                                   trailing: Text(amount(measure.read(run))),
+                                ),
+                              if (run.healthSamples.isNotEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(
+                                    left: 16,
+                                    right: 16,
+                                    bottom: 12,
+                                  ),
+                                  child: Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: OutlinedButton.icon(
+                                      icon: const Icon(
+                                        Icons.monitor_heart_outlined,
+                                        size: 18,
+                                      ),
+                                      label: Text(strings.viewSystemHealth),
+                                      onPressed: () {
+                                        Navigator.of(context).push(
+                                          MaterialPageRoute<void>(
+                                            builder: (_) =>
+                                                SystemHealthView.forTurns(
+                                                  title: modelLabel(run.model),
+                                                  models: widget.models,
+                                                  turns: [
+                                                    (
+                                                      turnId: 0,
+                                                      question: modelLabel(
+                                                        run.model,
+                                                      ),
+                                                      run: run,
+                                                    ),
+                                                  ],
+                                                ),
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                  ),
                                 ),
                             ],
                           );

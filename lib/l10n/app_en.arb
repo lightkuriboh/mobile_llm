@@ -255,5 +255,49 @@
   "kvQuantBench": "KV cache precision A/B (F16/Q8/Q4)",
   "threadSweepBench": "CPU thread scaling sweep",
   "jsonModeBench": "Structured JSON adherence",
-  "exportMarkdown": "Copy Markdown table"
+  "exportMarkdown": "Copy Markdown table",
+  "downloadQueue": "Download queue",
+  "queuedPosition": "Queued (#{position})",
+  "@queuedPosition": {
+    "placeholders": {
+      "position": {
+        "type": "int"
+      }
+    }
+  },
+  "resolvingDownload": "Resolving files…",
+  "downloadingInBackground": "Continues in background when screen is off",
+  "removeFromQueue": "Remove from queue",
+  "cancelAllDownloads": "Cancel all",
+  "copyFormatted": "Copy",
+  "copyRaw": "Copy raw",
+  "copiedText": "Copied to clipboard.",
+  "copiedRawText": "Copied raw text to clipboard.",
+  "memoryManager": "In-memory model",
+  "loadedInRam": "In RAM",
+  "loadingInRam": "Loading into RAM…",
+  "noModelInRam": "No model in RAM",
+  "loadIntoRam": "Load into RAM",
+  "unloadFromRam": "Unload",
+  "switchInRam": "Switch in RAM",
+  "activeInRamHint": "Stays resident across new chats for instant replies and LoRA hot-swapping.",
+  "appRamUsed": "App RAM",
+  "deviceRamFree": "Device RAM left",
+  "otherInstalledModels": "Switch to another installed model",
+  "systemHealth": "System health",
+  "memoryOverTime": "RAM usage over time (MB)",
+  "computeOverTime": "CPU / GPU / TPU load over time (%)",
+  "noHealthData": "No system health samples recorded for this conversation yet.",
+  "allTurns": "All turns",
+  "turnLabel": "Turn {index}",
+  "@turnLabel": {
+    "placeholders": {
+      "index": {
+        "type": "int"
+      }
+    }
+  },
+  "viewSystemHealth": "System health chart",
+  "pixelTpuLabel": "Pixel TPU",
+  "sensorRestrictedNote": "GPU/TPU counters require device kernel telemetry access and show N/A when restricted by Android SELinux."
 }

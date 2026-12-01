@@ -4,10 +4,12 @@ import 'package:intl/intl.dart';
 import '../data/artifacts.dart';
 import '../data/catalog.dart';
 import '../data/chat_store.dart';
+import '../inference/runtime.dart';
 import '../l10n/app_localizations.dart';
 import '../security/proprietary_vault.dart';
 import '../speech/speech_service.dart';
 import 'localized_problem.dart';
+import 'memory_manager.dart';
 import 'settings.dart';
 
 enum _ModelsFilter { all, catalog, custom, speech }
@@ -20,11 +22,19 @@ class ModelsView extends StatefulWidget {
     required this.choose,
     required this.remove,
     this.speech,
+    this.runtime,
+    this.busy = false,
+    this.preload,
+    this.unload,
   });
   final ArtifactStore files;
   final ChatStore db;
   final Future<void> Function(ChatModel) choose, remove;
   final SpeechService? speech;
+  final ChatRuntime? runtime;
+  final bool busy;
+  final Future<void> Function(ChatModel)? preload;
+  final Future<void> Function()? unload;
 
   @override
   State<ModelsView> createState() => _ModelsViewState();
@@ -298,7 +308,7 @@ class _ModelsViewState extends State<ModelsView> {
                                   trailing: IconButton(
                                     tooltip: strings.remove,
                                     icon: const Icon(Icons.delete_outline),
-                                    onPressed: files.isBusy
+                                    onPressed: files.isImporting
                                         ? null
                                         : () => act(dialog, () async {
                                             final confirmed =
@@ -360,7 +370,7 @@ class _ModelsViewState extends State<ModelsView> {
                       child: Text(strings.done),
                     ),
                     FilledButton(
-                      onPressed: files.isBusy
+                      onPressed: files.isImporting
                           ? null
                           : () async {
                               update(() => importError = null);
@@ -429,7 +439,7 @@ class _ModelsViewState extends State<ModelsView> {
                                   trailing: IconButton(
                                     tooltip: strings.remove,
                                     icon: const Icon(Icons.delete_outline),
-                                    onPressed: files.isBusy
+                                    onPressed: files.isImporting
                                         ? null
                                         : () => act(dialog, () async {
                                             final confirmed =
@@ -492,7 +502,7 @@ class _ModelsViewState extends State<ModelsView> {
                       child: Text(strings.done),
                     ),
                     FilledButton(
-                      onPressed: files.isBusy
+                      onPressed: files.isImporting
                           ? null
                           : () async {
                               update(() => importError = null);
@@ -523,12 +533,15 @@ class _ModelsViewState extends State<ModelsView> {
     BuildContext context,
     Artifact a,
     String label, {
+    String? queueLabel,
     ChatModel? onnxModel,
   }) {
     final strings = AppLocalizations.of(context);
     final ready = files.has(a);
     final partial = files.partialBytes(a);
-    final enabled = !files.isBusy;
+    final qIndex = files.queuePosition(a.name);
+    final inQueue = qIndex >= 0;
+    final importEnabled = !files.isImporting && !inQueue;
     final decimal = NumberFormat('0.00', strings.localeName);
     final size = a.bytes >= 1073741824
         ? '${decimal.format(a.bytes / 1073741824)} GiB'
@@ -536,6 +549,16 @@ class _ModelsViewState extends State<ModelsView> {
     final downloaded = partial >= 1073741824
         ? '${decimal.format(partial / 1073741824)} GiB'
         : '${decimal.format(partial / 1048576)} MiB';
+    final activeTask = qIndex == 0 ? files.activeDownload : null;
+    final statusDetail = activeTask != null
+        ? switch (activeTask.state) {
+            DownloadState.resolving => strings.resolvingDownload,
+            DownloadState.verifying => strings.verifyingDownload,
+            _ => '${(activeTask.progress * 100).toStringAsFixed(0)}%',
+          }
+        : qIndex > 0
+        ? strings.queuedPosition(qIndex + 1)
+        : null;
     return ListTile(
       contentPadding: EdgeInsets.zero,
       title: Text(label),
@@ -543,7 +566,8 @@ class _ModelsViewState extends State<ModelsView> {
         [
           size,
           if (ready) strings.installed,
-          if (partial > 0) strings.partialDownload(downloaded),
+          ?statusDetail,
+          if (!inQueue && partial > 0) strings.partialDownload(downloaded),
         ].join(' · '),
       ),
       trailing: Wrap(
@@ -551,12 +575,21 @@ class _ModelsViewState extends State<ModelsView> {
         children: [
           if (ready)
             const Icon(Icons.check_circle_outline)
+          else if (inQueue)
+            IconButton(
+              tooltip: qIndex == 0
+                  ? strings.cancelTransfer
+                  : strings.removeFromQueue,
+              icon: const Icon(Icons.cancel_outlined),
+              onPressed: () =>
+                  act(context, () => files.cancelDownload(a.name)),
+            )
           else ...[
             if (onnxModel == null)
               IconButton(
                 tooltip: strings.importArtifact(label.toLowerCase()),
                 icon: const Icon(Icons.folder_open_outlined),
-                onPressed: enabled
+                onPressed: importEnabled
                     ? () => act(context, () => files.install(a, download: false))
                     : null,
               ),
@@ -566,27 +599,26 @@ class _ModelsViewState extends State<ModelsView> {
                     ? strings.resumeDownload
                     : strings.downloadArtifact(label.toLowerCase()),
                 icon: const Icon(Icons.download_outlined),
-                onPressed: enabled
-                    ? () => act(context, () => files.install(a, download: true))
-                    : null,
+                onPressed: () => act(
+                  context,
+                  () => files.enqueueDownload(a, label: queueLabel ?? a.name),
+                ),
               )
             else if (onnxModel?.huggingFaceRepo != null)
               IconButton(
                 tooltip: strings.downloadArtifact(label.toLowerCase()),
                 icon: const Icon(Icons.download_outlined),
-                onPressed: enabled
-                    ? () => act(
-                        context,
-                        () => files.installOnnxFromHuggingFace(onnxModel!),
-                      )
-                    : null,
+                onPressed: () => act(
+                  context,
+                  () => files.enqueueOnnxDownload(onnxModel!),
+                ),
               ),
           ],
-          if (partial > 0)
+          if (!inQueue && partial > 0)
             IconButton(
               tooltip: strings.discardDownload,
               icon: const Icon(Icons.delete_outline),
-              onPressed: enabled
+              onPressed: !files.isImporting
                   ? () => act(context, () async {
                       final confirmed = await showDialog<bool>(
                         context: context,
@@ -609,6 +641,117 @@ class _ModelsViewState extends State<ModelsView> {
                   : null,
             ),
         ],
+      ),
+    );
+  }
+
+  Widget _downloadQueueCard(BuildContext context) {
+    final strings = AppLocalizations.of(context);
+    final queue = files.downloadQueue;
+    if (queue.isEmpty) return const SizedBox.shrink();
+    final active = queue.first;
+    final decimal = NumberFormat('0.0', strings.localeName);
+    String fmtSize(int bytes) => bytes >= 1073741824
+        ? '${decimal.format(bytes / 1073741824)} GiB'
+        : '${decimal.format(bytes / 1048576)} MiB';
+    final indeterminate =
+        active.state == DownloadState.verifying ||
+        active.state == DownloadState.resolving ||
+        active.totalBytes <= 0;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.downloading_outlined, size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${strings.downloadQueue} (${queue.length})',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                ),
+                if (queue.length > 1)
+                  TextButton(
+                    onPressed: () => act(context, files.cancelAllDownloads),
+                    child: Text(strings.cancelAllDownloads),
+                  ),
+              ],
+            ),
+            Text(
+              strings.downloadingInBackground,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    active.label,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  switch (active.state) {
+                    DownloadState.resolving => strings.resolvingDownload,
+                    DownloadState.verifying => strings.verifyingDownload,
+                    _ => active.totalBytes > 0
+                        ? '${fmtSize(active.downloadedBytes)} / ${fmtSize(active.totalBytes)}'
+                        : fmtSize(active.downloadedBytes),
+                  },
+                  style: Theme.of(context).textTheme.labelSmall,
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            LinearProgressIndicator(
+              value: indeterminate ? null : active.progress,
+            ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: () =>
+                    act(context, () => files.cancelDownload(active.id)),
+                child: Text(strings.cancelTransfer),
+              ),
+            ),
+            if (queue.length > 1) ...[
+              const Divider(height: 8),
+              for (var i = 1; i < queue.length; i++)
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Text('#${i + 1}'),
+                  title: Text(
+                    queue[i].label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    queue[i].state == DownloadState.resolving
+                        ? strings.resolvingDownload
+                        : strings.queuedPosition(i + 1),
+                  ),
+                  trailing: IconButton(
+                    tooltip: strings.removeFromQueue,
+                    icon: const Icon(Icons.close, size: 18),
+                    onPressed: () =>
+                        act(context, () => files.cancelDownload(queue[i].id)),
+                  ),
+                ),
+            ],
+          ],
+        ),
       ),
     );
   }
@@ -742,14 +885,14 @@ class _ModelsViewState extends State<ModelsView> {
               runSpacing: 4,
               children: [
                 OutlinedButton.icon(
-                  onPressed: files.isBusy
+                  onPressed: files.isImporting
                       ? null
                       : () => addCustomModelDialog(context),
                   icon: const Icon(Icons.add_box_outlined, size: 18),
                   label: Text(strings.addCustomModel),
                 ),
                 OutlinedButton.icon(
-                  onPressed: files.isBusy
+                  onPressed: files.isImporting
                       ? null
                       : () => importProprietaryDialog(context),
                   icon: const Icon(Icons.verified_user_outlined, size: 18),
@@ -762,17 +905,43 @@ class _ModelsViewState extends State<ModelsView> {
                 ),
               ],
             ),
-            if (files.current case final a?)
+            if (widget.runtime case final ResidentModelRuntime resident)
+              ResidentModelCard(
+                runtime: resident,
+                busy: widget.busy,
+                onUnload: () => act(
+                  context,
+                  () => widget.unload != null
+                      ? widget.unload!()
+                      : resident.unload(),
+                ),
+                onManage: widget.preload == null
+                    ? null
+                    : () => showMemoryManagerSheet(
+                        context,
+                        runtime: resident,
+                        files: files,
+                        busy: widget.busy,
+                        onLoadModel: (m) => act(context, () async {
+                          await widget.preload!(m);
+                        }),
+                        onUnload: () => act(
+                          context,
+                          () => widget.unload != null
+                              ? widget.unload!()
+                              : resident.unload(),
+                        ),
+                      ),
+              ),
+            if (files.downloadQueue.isNotEmpty) _downloadQueueCard(context),
+            if (files.isImporting && files.current != null)
               Card(
                 child: Padding(
                   padding: const EdgeInsets.all(14),
                   child: Column(
                     children: [
-                      Text(a.name),
-                      if (files.verifying) Text(strings.verifyingDownload),
-                      LinearProgressIndicator(
-                        value: files.verifying ? null : files.progress,
-                      ),
+                      Text(files.current!.name),
+                      LinearProgressIndicator(value: files.progress),
                       TextButton(
                         onPressed: () => act(context, files.cancel),
                         child: Text(strings.cancelTransfer),
@@ -810,21 +979,81 @@ class _ModelsViewState extends State<ModelsView> {
                         context,
                         m.weights,
                         strings.weights,
+                        queueLabel: '${m.label} · ${strings.weights}',
                         onnxModel: m.format == ModelFormat.onnx ? m : null,
                       ),
                       if (m.projector case final p?)
-                        artifact(context, p, strings.imageProjector),
+                        artifact(
+                          context,
+                          p,
+                          strings.imageProjector,
+                          queueLabel: '${m.label} · ${strings.imageProjector}',
+                        ),
                       if (m.tokenizer case final tokenizer?)
-                        artifact(context, tokenizer, strings.tokenizer),
+                        artifact(
+                          context,
+                          tokenizer,
+                          strings.tokenizer,
+                          queueLabel: '${m.label} · ${strings.tokenizer}',
+                        ),
                       Wrap(
                         spacing: 6,
+                        runSpacing: 4,
                         children: [
                           FilledButton.tonal(
-                            onPressed: files.ready(m) && !files.isBusy
+                            onPressed: files.ready(m) && !files.isImporting
                                 ? () => act(context, () => widget.choose(m))
                                 : null,
                             child: Text(strings.newChat),
                           ),
+                          if (widget.runtime
+                              case final ResidentModelRuntime resident
+                              when files.ready(m))
+                            ValueListenableBuilder<ResidentModelInfo?>(
+                              valueListenable: resident.residentModel,
+                              builder: (context, active, _) {
+                                final isLoaded = active?.modelId == m.id;
+                                final loading =
+                                    active?.status ==
+                                    ResidentModelStatus.loading;
+                                return OutlinedButton.icon(
+                                  onPressed: widget.busy || loading
+                                      ? null
+                                      : () => act(
+                                          context,
+                                          () => isLoaded
+                                              ? (widget.unload != null
+                                                    ? widget.unload!()
+                                                    : resident.unload())
+                                              : (widget.preload != null
+                                                    ? widget.preload!(m)
+                                                    : () async {
+                                                        final d =
+                                                            await db
+                                                                .savedDefaults(
+                                                                  m.id,
+                                                                ) ??
+                                                            factoryProfile;
+                                                        await resident.preload(
+                                                          m,
+                                                          d,
+                                                        );
+                                                      }()),
+                                        ),
+                                  icon: Icon(
+                                    isLoaded
+                                        ? Icons.stop_circle_outlined
+                                        : Icons.memory,
+                                    size: 16,
+                                  ),
+                                  label: Text(
+                                    isLoaded
+                                        ? strings.unloadFromRam
+                                        : strings.loadIntoRam,
+                                  ),
+                                );
+                              },
+                            ),
                           TextButton(
                             onPressed: () => act(context, () async {
                               final defaults =
@@ -861,14 +1090,14 @@ class _ModelsViewState extends State<ModelsView> {
                           ),
                           if (m.supportsLora)
                             TextButton(
-                              onPressed: files.isBusy
+                              onPressed: files.isImporting
                                   ? null
                                   : () => manageAdapters(context, m),
                               child: Text(strings.loraAdapters),
                             ),
                           if (m.supportsExternalDrafter)
                             TextButton(
-                              onPressed: files.isBusy
+                              onPressed: files.isImporting
                                   ? null
                                   : () => manageDrafters(context, m),
                               child: Text(strings.draftModels),
@@ -878,7 +1107,7 @@ class _ModelsViewState extends State<ModelsView> {
                               m.format == ModelFormat.gguf &&
                               m.projector == null)
                             TextButton(
-                              onPressed: files.isBusy
+                              onPressed: files.isImporting
                                   ? null
                                   : () => act(context, () async {
                                       final updated = await files
@@ -889,7 +1118,8 @@ class _ModelsViewState extends State<ModelsView> {
                                     }),
                               child: Text(strings.importProjector),
                             ),
-                          if (!files.isBusy &&
+                          if (!files.isImporting &&
+                              !files.isModelDownloading(m) &&
                               (files.has(m.weights) ||
                                   m.isCustom ||
                                   (m.projector != null &&

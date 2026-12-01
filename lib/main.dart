@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import 'package:drift/drift.dart' show QueryRow;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -20,11 +21,14 @@ import 'inference/runtime.dart';
 import 'l10n/app_localizations.dart';
 import 'speech/speech_service.dart';
 import 'ui/benchmark_lab.dart';
+import 'ui/formatted_message.dart';
 import 'ui/inference_stats.dart';
 import 'ui/language.dart';
 import 'ui/localized_problem.dart';
+import 'ui/memory_manager.dart';
 import 'ui/models.dart';
 import 'ui/settings.dart';
+import 'ui/system_health_view.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -153,10 +157,21 @@ class _HomeState extends State<_Home> {
   bool get busy => generation.busy;
   bool get stopping => generation.stopping;
   String get live => generation.live;
+  ResidentModelRuntime? get _residentRuntime =>
+      app.runtime is ResidentModelRuntime
+      ? app.runtime as ResidentModelRuntime
+      : null;
+  bool get _modelAlreadyInRam {
+    final info = _residentRuntime?.residentModel.value;
+    return info != null &&
+        info.modelId == model.id &&
+        info.status != ResidentModelStatus.loading;
+  }
+
   String get status => stopping
       ? strings.stopping
       : live.isEmpty
-      ? strings.openingModel
+      ? (_modelAlreadyInRam ? strings.generating : strings.openingModel)
       : strings.generating;
 
   bool _wasBusy = false, _wasStopping = false;
@@ -190,6 +205,7 @@ class _HomeState extends State<_Home> {
       // Load persisted custom & proprietary sideload models before opening chats.
       final custom = await db.customModels();
       app.files.setCustomModels(custom);
+      await app.files.syncNativeDownloads();
 
       // A crash can leave a staged media file or a partially copied model import.
       final media = Directory('${app.root.path}/media');
@@ -275,6 +291,68 @@ class _HomeState extends State<_Home> {
     turns = [];
     tab = 0;
     refresh();
+  }
+
+  Future<void> preloadModel(ChatModel target) async {
+    final resident = _residentRuntime;
+    if (resident == null) return;
+    final defaults = await db.savedDefaults(target.id) ?? factoryProfile;
+    await resident.preload(target, defaults);
+    if (tab == 0 && chat == null && model.id != target.id) {
+      model = target;
+      profile = defaults;
+      await _refreshModelAdapters();
+    }
+    refresh();
+  }
+
+  Future<void> unloadModel() async {
+    final resident = _residentRuntime;
+    if (resident != null) {
+      await resident.unload();
+    } else {
+      await app.runtime.release();
+    }
+    refresh();
+  }
+
+  Future<void> _copyMessage(String raw, {required bool asRaw}) async {
+    final text = asRaw ? raw : formattedPlainText(raw);
+    await Clipboard.setData(ClipboardData(text: text));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          content: Text(asRaw ? strings.copiedRawText : strings.copiedText),
+        ),
+      );
+    }
+  }
+
+  void _openChatHealth(int chatId, String title) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => SystemHealthView.forChat(
+          store: db,
+          chatId: chatId,
+          title: title,
+          models: app.files.allModels,
+        ),
+      ),
+    );
+  }
+
+  void _openMemoryManager() {
+    final resident = _residentRuntime;
+    if (resident == null) return;
+    showMemoryManagerSheet(
+      context,
+      runtime: resident,
+      files: app.files,
+      busy: busy || working,
+      onLoadModel: (target) => guard(() => preloadModel(target)),
+      onUnload: () => guard(unloadModel),
+    );
   }
 
   Future<void> open(int id) async {
@@ -625,6 +703,30 @@ class _HomeState extends State<_Home> {
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
         child: Row(
           children: [
+            if (_residentRuntime case final resident?)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: ValueListenableBuilder<ResidentModelInfo?>(
+                  valueListenable: resident.residentModel,
+                  builder: (context, info, _) {
+                    final dotColor = switch (info?.status) {
+                      ResidentModelStatus.loaded => Colors.green,
+                      ResidentModelStatus.generating =>
+                        Theme.of(context).colorScheme.primary,
+                      ResidentModelStatus.loading => Colors.amber,
+                      null => Theme.of(context).colorScheme.outline,
+                    };
+                    final label = info == null
+                        ? strings.noModelInRam
+                        : '${strings.loadedInRam}: ${info.modelLabel}';
+                    return ActionChip(
+                      avatar: Icon(Icons.circle, size: 10, color: dotColor),
+                      label: Text(label),
+                      onPressed: _openMemoryManager,
+                    );
+                  },
+                ),
+              ),
             if (model.supportsSpeculative)
               Padding(
                 padding: const EdgeInsets.only(right: 6),
@@ -715,20 +817,26 @@ class _HomeState extends State<_Home> {
       if (m.batteryTempC != null) '${m.batteryTempC!.toStringAsFixed(1)}°C',
     ];
     if (parts.isEmpty) return null;
+    final label = Text(
+      parts.join(' · '),
+      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
+      ),
+    );
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
-      child: Text(
-        parts.join(' · '),
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: Theme.of(context).colorScheme.onSurfaceVariant,
-        ),
-      ),
+      child: chat == null
+          ? label
+          : InkWell(
+              onTap: () => _openChatHealth(chat!, model.label),
+              child: label,
+            ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final locked = busy || working || app.files.isBusy;
+    final locked = busy || working || app.files.isImporting;
     final installed = tab == 0
         ? app.files.allModels.where(app.files.ready).toList()
         : const <ChatModel>[];
@@ -738,6 +846,14 @@ class _HomeState extends State<_Home> {
           [strings.appName, strings.historyTab, strings.modelsTab][tab],
         ),
         actions: [
+          if (tab == 0 && chat != null)
+            IconButton(
+              tooltip: strings.viewSystemHealth,
+              onPressed: locked
+                  ? null
+                  : () => _openChatHealth(chat!, model.label),
+              icon: const Icon(Icons.monitor_heart_outlined),
+            ),
           IconButton(
             tooltip: strings.benchmarkLab,
             onPressed: locked
@@ -813,6 +929,10 @@ class _HomeState extends State<_Home> {
             files: app.files,
             db: db,
             speech: speech,
+            runtime: app.runtime,
+            busy: busy || working,
+            preload: (m) => guard(() => preloadModel(m)),
+            unload: () => guard(unloadModel),
             choose: (m) => guard(() => newChat(m)),
             remove: (m) => guard(() async {
               if (await confirm(strings.removeModelConfirm(m.label))) {
@@ -834,18 +954,31 @@ class _HomeState extends State<_Home> {
                             _resolveModel(r.read<String>('model')).label,
                           ),
                           onTap: () => guard(() => open(r.read<int>('id'))),
-                          trailing: PopupMenuButton<String>(
-                            onSelected: (a) => guard(() => manage(r, a)),
-                            itemBuilder: (_) => [
-                              for (final a in ['rename', 'delete'])
-                                PopupMenuItem(
-                                  value: a,
-                                  child: Text(
-                                    a == 'rename'
-                                        ? strings.rename
-                                        : strings.delete,
-                                  ),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                tooltip: strings.viewSystemHealth,
+                                icon: const Icon(Icons.monitor_heart_outlined),
+                                onPressed: () => _openChatHealth(
+                                  r.read<int>('id'),
+                                  r.read<String>('title'),
                                 ),
+                              ),
+                              PopupMenuButton<String>(
+                                onSelected: (a) => guard(() => manage(r, a)),
+                                itemBuilder: (_) => [
+                                  for (final a in ['rename', 'delete'])
+                                    PopupMenuItem(
+                                      value: a,
+                                      child: Text(
+                                        a == 'rename'
+                                            ? strings.rename
+                                            : strings.delete,
+                                      ),
+                                    ),
+                                ],
+                              ),
                             ],
                           ),
                         ),
@@ -896,13 +1029,14 @@ class _HomeState extends State<_Home> {
                           final errorDetail = r.readNullable<String>(
                             'error_detail',
                           );
+                          final question = r.read<String>('question');
                           final answer = r.read<String>('answer');
                           return Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               if (i == 0 ||
                                   turns[i - 1].read<int>('id') !=
-                                      r.read<int>('id'))
+                                      r.read<int>('id')) ...[
                                 Align(
                                   alignment: Alignment.centerRight,
                                   child: Card(
@@ -933,12 +1067,45 @@ class _HomeState extends State<_Home> {
                                               onPressed: () =>
                                                   speech.playFile(audio),
                                             ),
-                                          Text(r.read<String>('question')),
+                                          FormattedMessageText(question),
                                         ],
                                       ),
                                     ),
                                   ),
                                 ),
+                                Align(
+                                  alignment: Alignment.centerRight,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      IconButton(
+                                        visualDensity: VisualDensity.compact,
+                                        tooltip: strings.copyFormatted,
+                                        icon: const Icon(
+                                          Icons.copy_outlined,
+                                          size: 16,
+                                        ),
+                                        onPressed: () => _copyMessage(
+                                          question,
+                                          asRaw: false,
+                                        ),
+                                      ),
+                                      IconButton(
+                                        visualDensity: VisualDensity.compact,
+                                        tooltip: strings.copyRaw,
+                                        icon: const Icon(
+                                          Icons.code_outlined,
+                                          size: 16,
+                                        ),
+                                        onPressed: () => _copyMessage(
+                                          question,
+                                          asRaw: true,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
                               Padding(
                                 padding: const EdgeInsets.symmetric(
                                   vertical: 10,
@@ -946,14 +1113,15 @@ class _HomeState extends State<_Home> {
                                 child: state == 'generating'
                                     ? ListenableBuilder(
                                         listenable: generation,
-                                        builder: (_, _) => SelectableText(
-                                          live.isEmpty ? status : live,
-                                        ),
+                                        builder: (_, _) => live.isEmpty
+                                            ? SelectableText(status)
+                                            : FormattedMessageText(live),
                                       )
-                                    : SelectableText(answer),
+                                    : FormattedMessageText(answer),
                               ),
                               if (state == 'complete' && answer.isNotEmpty)
-                                Row(
+                                Wrap(
+                                  crossAxisAlignment: WrapCrossAlignment.center,
                                   children: [
                                     ListenableBuilder(
                                       listenable: speech,
@@ -971,13 +1139,37 @@ class _HomeState extends State<_Home> {
                                         onPressed: () => speech.speaking
                                             ? speech.stopSpeaking()
                                             : speech.speak(
-                                                answer,
+                                                formattedPlainText(answer),
                                                 localeTag: localeTag,
                                               ),
                                       ),
                                     ),
+                                    IconButton(
+                                      visualDensity: VisualDensity.compact,
+                                      tooltip: strings.copyFormatted,
+                                      icon: const Icon(
+                                        Icons.copy_outlined,
+                                        size: 18,
+                                      ),
+                                      onPressed: () => _copyMessage(
+                                        answer,
+                                        asRaw: false,
+                                      ),
+                                    ),
+                                    IconButton(
+                                      visualDensity: VisualDensity.compact,
+                                      tooltip: strings.copyRaw,
+                                      icon: const Icon(
+                                        Icons.code_outlined,
+                                        size: 18,
+                                      ),
+                                      onPressed: () => _copyMessage(
+                                        answer,
+                                        asRaw: true,
+                                      ),
+                                    ),
                                     if (last && _telemetryPill() != null)
-                                      Expanded(child: _telemetryPill()!),
+                                      _telemetryPill()!,
                                   ],
                                 ),
                               if (state != 'complete' && state != 'generating')
@@ -1195,27 +1387,38 @@ class _HomeState extends State<_Home> {
           ),
         },
       ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: tab,
-        onDestinationSelected: (i) {
-          if (!busy && !working && !app.files.isBusy) {
-            setState(() => tab = i);
-          }
+      bottomNavigationBar: ListenableBuilder(
+        listenable: app.files,
+        builder: (context, _) {
+          final qCount = app.files.downloadQueue.length;
+          return NavigationBar(
+            selectedIndex: tab,
+            onDestinationSelected: (i) {
+              if (!busy && !working && !app.files.isImporting) {
+                setState(() => tab = i);
+              }
+            },
+            destinations: [
+              NavigationDestination(
+                icon: const Icon(Icons.chat_bubble_outline),
+                label: strings.chatTab,
+              ),
+              NavigationDestination(
+                icon: const Icon(Icons.history),
+                label: strings.historyTab,
+              ),
+              NavigationDestination(
+                icon: qCount > 0
+                    ? Badge(
+                        label: Text('$qCount'),
+                        child: const Icon(Icons.layers_outlined),
+                      )
+                    : const Icon(Icons.layers_outlined),
+                label: strings.modelsTab,
+              ),
+            ],
+          );
         },
-        destinations: [
-          NavigationDestination(
-            icon: const Icon(Icons.chat_bubble_outline),
-            label: strings.chatTab,
-          ),
-          NavigationDestination(
-            icon: const Icon(Icons.history),
-            label: strings.historyTab,
-          ),
-          NavigationDestination(
-            icon: const Icon(Icons.layers_outlined),
-            label: strings.modelsTab,
-          ),
-        ],
       ),
     );
   }
