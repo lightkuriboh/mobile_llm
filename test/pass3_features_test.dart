@@ -174,12 +174,16 @@ class _FakeEdgeModel implements edge.InferenceModel {
   }
 }
 
-class _FakeResidentRuntime implements ChatRuntime, ResidentModelRuntime {
+class _FakeResidentRuntime
+    implements ChatRuntime, MeasuredRuntime, ResidentModelRuntime {
   final ValueNotifier<ResidentModelInfo?> _resident = ValueNotifier(null);
   int preloadCalls = 0;
   int unloadCalls = 0;
   int answerCalls = 0;
   String replyText = '<think>\nPlan\n</think>\n## Summary\n- **Bold** & `code`';
+  RuntimeMetrics? nextMetrics;
+  @override
+  RuntimeMetrics? lastMetrics;
 
   @override
   ValueListenable<ResidentModelInfo?> get residentModel => _resident;
@@ -226,6 +230,7 @@ class _FakeResidentRuntime implements ChatRuntime, ResidentModelRuntime {
       contextWindow: profile.window,
     );
     yield replyText;
+    lastMetrics = nextMetrics;
     _resident.value = _resident.value?.copyWith(
       status: ResidentModelStatus.loaded,
     );
@@ -1080,6 +1085,70 @@ Plain __underlined bold__.''';
       await tester.tap(find.text('System health chart'));
       await _settleRealAsync(tester);
       expect(find.byType(SystemHealthView), findsOneWidget);
+    });
+
+    testWidgets('per-message tok/s updates accurately when switching historical chats', (
+      tester,
+    ) async {
+      final root = Directory.systemTemp.createTempSync('pocket_hist_tps');
+      addTearDown(() => root.deleteSync(recursive: true));
+      final files = ArtifactStore(Directory('${root.path}/models'));
+      files.root.createSync(recursive: true);
+      files.file(catalog.first.weights).createSync(recursive: true);
+      final db = ChatStore(NativeDatabase.memory());
+      addTearDown(db.close);
+      final runtime = _FakeResidentRuntime()
+        ..replyText = 'First reply'
+        ..nextMetrics = const RuntimeMetrics(
+          backend: 'cpu',
+          tokensPerSecond: 12.5,
+          peakRssMb: 410,
+        );
+
+      await tester.runAsync(
+        () => tester.pumpWidget(
+          PocketChat(
+            db: db,
+            files: files,
+            root: root,
+            runtime: runtime,
+            saveLanguage: (_) async {},
+          ),
+        ),
+      );
+      await _settleRealAsync(tester, waitFor: find.byType(EditableText));
+
+      // Chat A: 12.5 tok/s
+      await tester.enterText(find.byType(EditableText).last, 'Chat A prompt');
+      await tester.runAsync(() => tester.tap(find.byTooltip('Send')));
+      await _settleRealAsync(tester, waitFor: find.textContaining('12.5 tok/s'));
+      expect(find.textContaining('12.5 tok/s'), findsOneWidget);
+
+      // Start Chat B with a different speed: 44.8 tok/s
+      runtime
+        ..replyText = 'Second reply'
+        ..nextMetrics = const RuntimeMetrics(
+          backend: 'gpu',
+          tokensPerSecond: 44.8,
+          peakRssMb: 520,
+        );
+      await tester.runAsync(
+        () => tester.tap(find.byTooltip('New conversation')),
+      );
+      await _settleRealAsync(tester, waitFor: find.text('Start a conversation'));
+      await tester.enterText(find.byType(EditableText).last, 'Chat B prompt');
+      await tester.runAsync(() => tester.tap(find.byTooltip('Send')));
+      await _settleRealAsync(tester, waitFor: find.textContaining('44.8 tok/s'));
+      expect(find.textContaining('44.8 tok/s'), findsOneWidget);
+      expect(find.textContaining('12.5 tok/s'), findsNothing);
+
+      // Reopen historical Chat A from History -> must show 12.5 tok/s, NOT 44.8 tok/s!
+      await tester.tap(find.text('History'));
+      await _settleRealAsync(tester, waitFor: find.text('Chat A prompt'));
+      await tester.runAsync(() => tester.tap(find.text('Chat A prompt')));
+      await _settleRealAsync(tester, waitFor: find.textContaining('12.5 tok/s'));
+      expect(find.textContaining('12.5 tok/s'), findsOneWidget);
+      expect(find.textContaining('44.8 tok/s'), findsNothing);
     });
   });
 }

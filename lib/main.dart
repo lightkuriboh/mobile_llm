@@ -284,6 +284,7 @@ class _HomeState extends State<_Home> {
   Future<void> newChat(ChatModel selected) async {
     await speech.bargeIn();
     await clearDraft();
+    generation.clearLastRun();
     model = selected;
     profile = await db.savedDefaults(model.id);
     await _refreshModelAdapters();
@@ -359,6 +360,7 @@ class _HomeState extends State<_Home> {
     await speech.bargeIn();
     final row = await db.chatById(id);
     await clearDraft();
+    generation.clearLastRun();
     chat = id;
     model = _resolveModel(row.read<String>('model'));
     profile = Profile.decode(row.read<String>('settings'));
@@ -800,21 +802,42 @@ class _HomeState extends State<_Home> {
     );
   }
 
-  Widget? _telemetryPill() {
-    final run = generation.lastRun;
-    if (run == null || run.status != 'complete') return null;
-    final m = run.metrics;
+  Widget? _telemetryPill(QueryRow row) {
+    final attemptId = row.read<int>('attempt');
+    final liveMatch =
+        generation.lastAttemptId == attemptId ? generation.lastRun : null;
+    final backend =
+        row.readNullable<String>('run_backend') ?? liveMatch?.metrics.backend;
+    final tps =
+        row.readNullable<double>('run_tps') ??
+        liveMatch?.metrics.tokensPerSecond;
+    final ttftMs = row.readNullable<double>('run_ttft_ms') ?? liveMatch?.ttftMs;
+    final cachedPrompt =
+        row.readNullable<int>('run_cached_prompt_tokens') ??
+        liveMatch?.metrics.cachedPromptTokens;
+    final draftTokens =
+        row.readNullable<int>('run_draft_tokens') ??
+        liveMatch?.metrics.draftTokens;
+    final acceptedDraft =
+        row.readNullable<int>('run_accepted_draft_tokens') ??
+        liveMatch?.metrics.acceptedDraftTokens;
+    final acceptanceRate =
+        draftTokens != null && acceptedDraft != null && draftTokens > 0
+        ? (acceptedDraft / draftTokens) * 100
+        : null;
+    final peakRssMb =
+        row.readNullable<double>('run_peak_rss_mb') ??
+        liveMatch?.metrics.peakRssMb;
+    final batteryTempC = liveMatch?.metrics.batteryTempC;
+
     final parts = <String>[
-      if (m.backend != null) m.backend!.toUpperCase(),
-      if (m.tokensPerSecond != null)
-        '${m.tokensPerSecond!.toStringAsFixed(1)} tok/s',
-      if (run.ttftMs != null) 'TTFT ${run.ttftMs!.toStringAsFixed(0)} ms',
-      if (m.cachedPromptTokens != null && m.cachedPromptTokens! > 0)
-        'KV ${m.cachedPromptTokens}',
-      if (m.acceptanceRate != null)
-        'Acc ${m.acceptanceRate!.toStringAsFixed(0)}%',
-      if (m.peakRssMb != null) '${m.peakRssMb!.toStringAsFixed(0)} MB',
-      if (m.batteryTempC != null) '${m.batteryTempC!.toStringAsFixed(1)}°C',
+      if (backend != null) backend.toUpperCase(),
+      if (tps != null) '${tps.toStringAsFixed(1)} tok/s',
+      if (ttftMs != null) 'TTFT ${ttftMs.toStringAsFixed(0)} ms',
+      if (cachedPrompt != null && cachedPrompt > 0) 'KV $cachedPrompt',
+      if (acceptanceRate != null) 'Acc ${acceptanceRate.toStringAsFixed(0)}%',
+      if (peakRssMb != null) '${peakRssMb.toStringAsFixed(0)} MB',
+      if (batteryTempC != null) '${batteryTempC.toStringAsFixed(1)}°C',
     ];
     if (parts.isEmpty) return null;
     final label = Text(
@@ -1168,8 +1191,7 @@ class _HomeState extends State<_Home> {
                                         asRaw: true,
                                       ),
                                     ),
-                                    if (last && _telemetryPill() != null)
-                                      _telemetryPill()!,
+                                    ?_telemetryPill(r),
                                   ],
                                 ),
                               if (state != 'complete' && state != 'generating')

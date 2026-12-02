@@ -456,8 +456,14 @@ class ChatStore extends GeneratedDatabase {
   ).getSingle();
   Future<List<QueryRow>> turns(int id) async {
     final rows = await customSelect(
-      'SELECT t.*, a.id AS attempt,a.answer,a.status,a.error,a.error_detail '
-      'FROM turns t JOIN attempts a ON a.turn=t.id WHERE chat=? ORDER BY t.id,a.id',
+      'SELECT t.*, a.id AS attempt, a.answer, a.status, a.error, a.error_detail, '
+      'r.backend AS run_backend, r.tokens_per_second AS run_tps, '
+      'r.ttft_ms AS run_ttft_ms, r.cached_prompt_tokens AS run_cached_prompt_tokens, '
+      'r.draft_tokens AS run_draft_tokens, r.accepted_draft_tokens AS run_accepted_draft_tokens, '
+      'r.peak_rss_mb AS run_peak_rss_mb '
+      'FROM turns t JOIN attempts a ON a.turn=t.id '
+      'LEFT JOIN inference_runs r ON r.attempt=a.id '
+      'WHERE chat=? ORDER BY t.id,a.id',
       variables: [Variable(id)],
     ).get();
     if (mediaDirectory == null) return rows;

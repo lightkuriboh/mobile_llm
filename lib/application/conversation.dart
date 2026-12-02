@@ -20,6 +20,12 @@ class ConversationController extends ChangeNotifier {
   bool busy = false, stopping = false;
   String live = '';
   InferenceRun? lastRun;
+  int? lastAttemptId;
+
+  void clearLastRun() {
+    lastRun = null;
+    lastAttemptId = null;
+  }
 
   Future<void> stop() async {
     if (!busy || stopping) return;
@@ -44,6 +50,7 @@ class ConversationController extends ChangeNotifier {
     stopping = false;
     live = '';
     lastRun = null;
+    lastAttemptId = null;
     notifyListeners();
     int? attempt;
     final startedAt = DateTime.now();
@@ -139,6 +146,7 @@ class ConversationController extends ChangeNotifier {
       final status = stopping ? 'stopped' : 'complete';
       final completedRun = run(status, healthSamples);
       lastRun = completedRun;
+      lastAttemptId = attempt;
       await store.finish(attempt, live, status, run: completedRun);
     } catch (e) {
       if (healthSession != null) {
