@@ -1,0 +1,122 @@
+/* Modern Web Guidance: dark-mode color-scheme + light-dark() with prefers-color-scheme fallback */
+:root {
+  --bg-canvas-light: #f4f6f9;
+  --bg-canvas-dark: #0d1117;
+  --bg-surface-light: #ffffff;
+  --bg-surface-dark: #161b22;
+  --bg-elevated-light: #eef2f6;
+  --bg-elevated-dark: #1f2630;
+  --border-light: #d0d7de;
+  --border-dark: #30363d;
+  --text-primary-light: #1f2328;
+  --text-primary-dark: #e6edf3;
+  --text-muted-light: #59636e;
+  --text-muted-dark: #8b949e;
+
+  --accent-light: #0969da;
+  --accent-dark: #58a6ff;
+  --accent-contrast-light: #ffffff;
+  --accent-contrast-dark: #061425;
+  --ok-light: #1a7f37;
+  --ok-dark: #3fb950;
+  --warn-light: #9a6700;
+  --warn-dark: #d29922;
+  --err-light: #cf222e;
+  --err-dark: #f85149;
+  --purple-light: #8250df;
+  --purple-dark: #bc8cff;
+  --orange-light: #bc4c00;
+  --orange-dark: #f0883e;
+  --teal-light: #0e7490;
+  --teal-dark: #2dd4bf;
+
+  --bg-canvas: var(--bg-canvas-light);
+  --bg-surface: var(--bg-surface-light);
+  --bg-elevated: var(--bg-elevated-light);
+  --border: var(--border-light);
+  --text-primary: var(--text-primary-light);
+  --text-muted: var(--text-muted-light);
+  --accent: var(--accent-light);
+  --accent-contrast: var(--accent-contrast-light);
+  --ok: var(--ok-light);
+  --warn: var(--warn-light);
+  --err: var(--err-light);
+  --purple: var(--purple-light);
+  --orange: var(--orange-light);
+  --teal: var(--teal-light);
+
+  @media (prefers-color-scheme: dark) {
+    --bg-canvas: var(--bg-canvas-dark);
+    --bg-surface: var(--bg-surface-dark);
+    --bg-elevated: var(--bg-elevated-dark);
+    --border: var(--border-dark);
+    --text-primary: var(--text-primary-dark);
+    --text-muted: var(--text-muted-dark);
+    --accent: var(--accent-dark);
+    --accent-contrast: var(--accent-contrast-dark);
+    --ok: var(--ok-dark);
+    --warn: var(--warn-dark);
+    --err: var(--err-dark);
+    --purple: var(--purple-dark);
+    --orange: var(--orange-dark);
+    --teal: var(--teal-dark);
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
+    --bg-surface: light-dark(var(--bg-surface-light), var(--bg-surface-dark));
+    --bg-elevated: light-dark(var(--bg-elevated-light), var(--bg-elevated-dark));
+    --border: light-dark(var(--border-light), var(--border-dark));
+    --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+    --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+    --accent: light-dark(var(--accent-light), var(--accent-dark));
+    --accent-contrast: light-dark(var(--accent-contrast-light), var(--accent-contrast-dark));
+    --ok: light-dark(var(--ok-light), var(--ok-dark));
+    --warn: light-dark(var(--warn-light), var(--warn-dark));
+    --err: light-dark(var(--err-light), var(--err-dark));
+    --purple: light-dark(var(--purple-light), var(--purple-dark));
+    --orange: light-dark(var(--orange-light), var(--orange-dark));
+    --teal: light-dark(var(--teal-light), var(--teal-dark));
+  }
+
+  color-scheme: light dark;
+  accent-color: var(--accent);
+  --font-sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: var(--bg-canvas-dark);
+  --bg-surface: var(--bg-surface-dark);
+  --bg-elevated: var(--bg-elevated-dark);
+  --border: var(--border-dark);
+  --text-primary: var(--text-primary-dark);
+  --text-muted: var(--text-muted-dark);
+  --accent: var(--accent-dark);
+  --accent-contrast: var(--accent-contrast-dark);
+  --ok: var(--ok-dark);
+  --warn: var(--warn-dark);
+  --err: var(--err-dark);
+  --purple: var(--purple-dark);
+  --orange: var(--orange-dark);
+  --teal: var(--teal-dark);
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: var(--bg-canvas-light);
+  --bg-surface: var(--bg-surface-light);
+  --bg-elevated: var(--bg-elevated-light);
+  --border: var(--border-light);
+  --text-primary: var(--text-primary-light);
+  --text-muted: var(--text-muted-light);
+  --accent: var(--accent-light);
+  --accent-contrast: var(--accent-contrast-light);
+  --ok: var(--ok-light);
+  --warn: var(--warn-light);
+  --err: var(--err-light);
+  --purple: var(--purple-light);
+  --orange: var(--orange-light);
+  --teal: var(--teal-light);
+}
