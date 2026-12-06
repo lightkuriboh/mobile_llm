@@ -1,0 +1,94 @@
+experiment:
+  name: "gemma4_qwen_fleet_comparison"
+  description: "Multi-phone matrix comparing Pocket Chat app harness vs native CLI across Android devices."
+  thermal_policy:
+    cooldown_between_runs: true
+    target_battery_temp_c: 34.0
+    require_thermal_status: "NONE"
+    max_cooldown_sec: 180
+  hygiene:
+    airplane_mode: false
+    screen_brightness: 25
+    min_battery_pct: 20
+    prefer_wireless_adb: false
+
+datasets:
+  text_throughput:
+    path: "../datasets/starter_text_throughput.jsonl"
+    validators: ["expected_contains"]
+  json_adherence:
+    path: "../datasets/starter_json_adherence.jsonl"
+    validators: ["valid_json", "json_schema"]
+
+configs:
+  app_llama_vulkan_q8kv:
+    harness:
+      mode: "app"
+      flags:
+        package_id: "dev.localchat.mobile_llm_app"
+        build_flavor: "release"
+        stream_batch_threshold: 1
+    engine: "llama_cpp"
+    backend: "vulkan"
+    context_window: 2048
+    max_output_tokens: 96
+    threads: 4
+    kv_cache_type: "q8_0"
+    flash_attention: true
+    temperature: 0.0
+    seed: 42
+    execution:
+      warmups: 1
+      repeats: 2
+      reset_mode: "reset_kv_session"
+      timeout_sec: 120
+    perfetto:
+      preset: "standard"
+      retention: "first_and_anomalies"
+
+  native_llama_vulkan_q8kv:
+    extends: "app_llama_vulkan_q8kv"
+    harness:
+      mode: "native_cli"
+      flags:
+        runner: "llama-cli"
+        binary_path: "/data/local/tmp/mllm_profiler/bin/llama-cli"
+        extra_args: ["--no-display-prompt", "--flash-attn"]
+
+  app_litert_npu_mtp:
+    harness:
+      mode: "app"
+      flags:
+        package_id: "dev.localchat.mobile_llm_app"
+        build_flavor: "release"
+    engine: "litert_lm"
+    backend: "npu"
+    speculative_mode: "mtp"
+    context_window: 2048
+    max_output_tokens: 96
+    temperature: 0.0
+    seed: 42
+    execution:
+      warmups: 1
+      repeats: 2
+      reset_mode: "reset_kv_session"
+    perfetto:
+      preset: "power_rails"
+      retention: "first_and_anomalies"
+
+matrix:
+  - device: "mock-pixel-10-pro"
+    runs:
+      - { model: "e4bQ4", config: "app_llama_vulkan_q8kv", dataset: "text_throughput" }
+      - { model: "e4bQ4", config: "native_llama_vulkan_q8kv", dataset: "text_throughput" }
+      - { model: "e4bLite", config: "app_litert_npu_mtp", dataset: "text_throughput" }
+      - { model: "e4bQ4", config: "app_llama_vulkan_q8kv", dataset: "json_adherence", overrides: { json_mode: true } }
+
+  - device: "mock-galaxy-s25"
+    runs:
+      - { model: "e4bQ4", config: "app_llama_vulkan_q8kv", dataset: "text_throughput" }
+      - { model: "e4bQ4", config: "native_llama_vulkan_q8kv", dataset: "text_throughput" }
+
+  - device: "mock-budget-6gb"
+    runs:
+      - { model: "qwen3_06b_q8", config: "app_llama_vulkan_q8kv", dataset: "text_throughput", overrides: { backend: "cpu", threads: 4 } }

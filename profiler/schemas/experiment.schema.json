@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://localchat.dev/schemas/mllm-profiler-experiment.v1.json",
+  "title": "Mobile LLM Profiler Experiment Manifest",
+  "type": "object",
+  "required": ["experiment", "datasets", "configs", "matrix"],
+  "properties": {
+    "experiment": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "thermal_policy": {
+          "type": "object",
+          "properties": {
+            "cooldown_between_runs": { "type": "boolean", "default": true },
+            "target_battery_temp_c": { "type": "number", "default": 34.0 },
+            "require_thermal_status": { "type": "string", "default": "NONE" },
+            "max_cooldown_sec": { "type": "integer", "minimum": 0, "default": 300 }
+          }
+        },
+        "hygiene": {
+          "type": "object",
+          "properties": {
+            "airplane_mode": { "type": "boolean", "default": false },
+            "screen_brightness": { "type": "integer", "minimum": 1, "maximum": 255 },
+            "min_battery_pct": { "type": "integer", "minimum": 0, "maximum": 100, "default": 20 },
+            "prefer_wireless_adb": { "type": "boolean", "default": false }
+          }
+        }
+      }
+    },
+    "datasets": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["path"],
+        "properties": {
+          "path": { "type": "string" },
+          "validators": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "evaluators": {
+            "type": "array",
+            "items": { "type": "object" }
+          }
+        }
+      }
+    },
+    "configs": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "extends": { "type": "string" },
+          "harness": {
+            "type": "object",
+            "properties": {
+              "mode": { "type": "string", "enum": ["app", "native_cli"], "default": "app" },
+              "flags": { "type": "object" }
+            }
+          },
+          "engine": { "type": "string", "enum": ["llama_cpp", "litert_lm", "onnx", "executorch"] },
+          "backend": { "type": "string", "enum": ["cpu", "gpu", "vulkan", "opencl", "npu", "xnnpack", "metal"] },
+          "context_window": { "type": "integer", "minimum": 128 },
+          "max_output_tokens": { "type": "integer", "minimum": 1 },
+          "threads": { "type": "integer", "minimum": 0 },
+          "batch_size": { "type": "integer", "minimum": 0 },
+          "kv_cache_type": { "type": "string", "enum": ["f16", "q8_0", "q4_0"] },
+          "flash_attention": { "type": "boolean" },
+          "temperature": { "type": "number", "minimum": 0 },
+          "top_p": { "type": "number", "minimum": 0, "maximum": 1 },
+          "top_k": { "type": "integer", "minimum": 0 },
+          "seed": { "type": ["integer", "null"] },
+          "speculative_mode": { "type": "string", "enum": ["off", "on", "mtp", "ngram", "draft"] },
+          "draft_model": { "type": ["string", "null"] },
+          "lora_id": { "type": ["string", "null"] },
+          "lora_scale": { "type": "number" },
+          "extra_loras": { "type": "object" },
+          "json_mode": { "type": "boolean" },
+          "enable_thinking": { "type": "boolean" },
+          "execution": {
+            "type": "object",
+            "properties": {
+              "warmups": { "type": "integer", "minimum": 0, "default": 0 },
+              "repeats": { "type": "integer", "minimum": 1, "default": 1 },
+              "reset_mode": {
+                "type": "string",
+                "enum": ["keep_resident", "reset_kv_session", "cold_model_reload", "restart_process"],
+                "default": "reset_kv_session"
+              },
+              "timeout_sec": { "type": "integer", "minimum": 5, "default": 180 }
+            }
+          },
+          "perfetto": {
+            "type": "object",
+            "properties": {
+              "preset": { "type": "string", "enum": ["off", "standard", "power_rails", "native_alloc"], "default": "off" },
+              "retention": {
+                "type": "string",
+                "enum": ["all", "representative_only", "first_and_anomalies", "anomalies_only"],
+                "default": "first_and_anomalies"
+              },
+              "custom_pbtx_path": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "matrix": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["device", "runs"],
+        "properties": {
+          "device": { "type": "string" },
+          "runs": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["model", "config", "dataset"],
+              "properties": {
+                "model": { "type": "string" },
+                "config": { "type": "string" },
+                "dataset": { "type": "string" },
+                "overrides": { "type": "object" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

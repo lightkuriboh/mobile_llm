@@ -1,0 +1,20 @@
+# Python daemon
+daemon/.venv/
+daemon/.pytest_cache/
+daemon/.ruff_cache/
+daemon/.coverage
+daemon/htmlcov/
+daemon/src/*.egg-info/
+**/__pycache__/
+*.pyc
+
+# Web-UI & Tauri build artifacts
+ui/node_modules/
+ui/dist/
+ui/coverage/
+ui/src-tauri/target/
+
+# Local profiling outputs
+out_reports/
+*.perfetto-trace
+*.mllmrun.zip

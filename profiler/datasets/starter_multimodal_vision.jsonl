@@ -1,0 +1,2 @@
+{"id": "vision_fixture_1", "category": "multimodal_vision", "turns": [{"prompt": "Which shape is on the left, and what color is it?", "images": ["../../test/fixtures/1.png"], "max_output_tokens": 64}, {"prompt": "What shape and color is on the right?", "max_output_tokens": 64}]}
+{"id": "vision_fixture_2", "category": "multimodal_vision", "turns": [{"prompt": "Which shape is on the left, and what color is it?", "images": ["../../test/fixtures/2.png"], "max_output_tokens": 64}, {"prompt": "What shape and color is on the right?", "max_output_tokens": 64}]}

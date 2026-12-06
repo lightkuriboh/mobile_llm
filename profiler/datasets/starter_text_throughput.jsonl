@@ -1,0 +1,4 @@
+{"id": "kv_turn_pair", "category": "throughput_kv", "system_prompt": "Answer concisely and accurately.", "turns": [{"prompt": "Explain KV caching in transformer decoding in three concise sentences.", "max_output_tokens": 96}, {"prompt": "Now list two hardware bottlenecks of mobile LLM inference in one short sentence each.", "max_output_tokens": 96}]}
+{"id": "quant_basics", "category": "reasoning", "system_prompt": "Answer concisely and accurately.", "prompt": "Compare Q4_K_M and Q8_0 GGUF quantization for mobile phones in two bullet points.", "max_output_tokens": 96}
+{"id": "vietnam_capital", "category": "factual", "prompt": "What is the capital of Vietnam? Answer in one short sentence.", "expected_contains": "Hanoi", "max_output_tokens": 32}
+{"id": "speculative_explain", "category": "throughput", "prompt": "How does speculative decoding improve autoregressive token generation speed on memory-bandwidth-bound mobile SoCs?", "max_output_tokens": 112}
