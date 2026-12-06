@@ -867,7 +867,7 @@ Plain __underlined bold__.''';
       raw.execute(
         'CREATE TABLE custom_models(id TEXT PRIMARY KEY, metadata TEXT NOT NULL, proprietary INTEGER NOT NULL DEFAULT 0)',
       );
-      raw.dispose();
+      raw.close();
 
       final store = ChatStore(NativeDatabase(dbFile));
       addTearDown(store.close);

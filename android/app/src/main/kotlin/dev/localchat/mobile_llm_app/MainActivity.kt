@@ -32,7 +32,7 @@ class MainActivity : FlutterActivity() {
         }
         askedNotificationPermission = true
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 793)
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 794)
         }
     }
 
@@ -118,7 +118,7 @@ class MainActivity : FlutterActivity() {
                 "cancel" -> { cancelled.set(true); result.success(null) }
                 "copy", "copyAdapter" -> {
                     val isAdapter = call.method == "copyAdapter"
-                    val uri = Uri.parse(call.argument<String>("uri"))
+                    val uri = Uri.parse(requireNotNull(call.argument<String>("uri")))
                     val dest = File(call.argument<String>("destination")!!)
                     val sha = if (isAdapter) null else requireNotNull(call.argument<String>("sha"))
                     val size = call.argument<Number>("bytes")!!.toLong()

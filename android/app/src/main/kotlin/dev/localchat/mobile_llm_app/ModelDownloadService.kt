@@ -9,7 +9,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
-import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.StatFs
@@ -17,7 +16,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
-import java.net.URL
+import java.net.URI
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -174,15 +173,11 @@ class ModelDownloadService : Service() {
     }
 
     private fun startForegroundCompat(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        startForeground(
+            NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
     }
 
     private fun ensureChannel() {
@@ -211,13 +206,10 @@ class ModelDownloadService : Service() {
         }
         if (wifiLock == null) {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            wifiLock = wm?.createWifiLock(mode, "PocketChat:ModelWifi")?.apply {
+            wifiLock = wm?.createWifiLock(
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
+                "PocketChat:ModelWifi",
+            )?.apply {
                 setReferenceCounted(false)
                 runCatching { acquire() }
             }
@@ -427,7 +419,7 @@ class ModelDownloadService : Service() {
         var redirects = 0
         while (redirects < MAX_REDIRECTS) {
             if (cancelActiveFlag.get()) throw CancelledException()
-            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+            val conn = (URI(current).toURL().openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 20_000
                 readTimeout = 30_000
@@ -446,7 +438,7 @@ class ModelDownloadService : Service() {
                 if (location.isNullOrBlank()) {
                     throw IOException("Redirect $code without Location header")
                 }
-                current = URL(URL(current), location).toString()
+                current = URI(current).resolve(location).toString()
                 redirects++
                 continue
             }
