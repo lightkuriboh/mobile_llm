@@ -3,20 +3,20 @@ package dev.localchat.mobile_llm_app
 import android.app.Activity
 import android.app.ActivityManager
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
-import android.os.PowerManager
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.util.Base64
+import android.util.Log
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -28,12 +28,12 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileDescriptor
 import java.io.FileOutputStream
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
+import java.io.IOException
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.security.Signature
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
@@ -41,6 +41,8 @@ import java.security.spec.X509EncodedKeySpec
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -54,98 +56,213 @@ import javax.crypto.spec.SecretKeySpec
  *
  * Applies ONLY to special `.pmllm` proprietary sideloaded models:
  * 1. Android Keystore hardware-backed EC P-256 key attestation (parsing
- *    extension 1.3.6.1.4.1.11129.2.1.17 for StrongBox/TEE security level and
- *    Verified Boot posture) + APK signing certificate + root/emulator posture.
- * 2. ECDSA P-256 publisher manifest signature verification.
+ *    extension 1.3.6.1.4.1.11129.2.1.17 for StrongBox/TEE security level,
+ *    challenge verification, certificate chain validation, and Verified Boot)
+ *    + APK signing certificate + root/emulator posture.
+ * 2. Pinned ECDSA P-256 publisher manifest signature verification.
  * 3. Layered anti-theft protection: per-chunk AES-256-GCM encryption + byte
- *    permutation obfuscation (zero recognizable GGUF/FlatBuffer bytes on disk)
- *    with the model DEK re-wrapped inside a non-exportable AndroidKeyStore key
- *    and stored in `noBackupFilesDir/vault/`.
+ *    permutation obfuscation with the model DEK re-wrapped inside a
+ *    non-exportable AndroidKeyStore key bound via GCM AAD (`modelId`,
+ *    `manifestSha256`, `policy`) inside `noBackupFilesDir/vault/`.
  * 4. Ephemeral zero-plaintext-on-disk runtime opening via `memfd_create`
- *    (<= 256 MiB) or immediately-unlinked anonymous FD (`0600`, unlinked before
- *    returning) exposed as both raw `fd` and `/proc/self/fd/<fd>`.
+ *    (<= 256 MiB) or immediately-unlinked anonymous FD (`0600` via `Os.open`).
  */
-class ProprietaryVault(private val activity: Activity) {
-    private val worker = Executors.newSingleThreadExecutor()
+class ProprietaryVault(activity: Activity) {
+    private val appContext: Context = activity.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val cryptoWorker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "PocketVaultCrypto").apply { isDaemon = true }
+    }
+    private val infoWorker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "PocketVaultInfo").apply { isDaemon = true }
+    }
     private val openHandles = ConcurrentHashMap<String, ParcelFileDescriptor>()
+    private val disposed = AtomicBoolean(false)
+    private val secureRandom = SecureRandom()
+    private var channel: MethodChannel? = null
 
     companion object {
+        private const val TAG = "PocketVault"
         private val MAGIC = byteArrayOf(0x50, 0x4D, 0x4C, 0x4C, 0x4D, 0x01) // PMLLM\x01
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val ATTESTATION_OID = "1.3.6.1.4.1.11129.2.1.17"
         private const val DEFAULT_DEV_PASSPHRASE = "pmllm-dev-provisioning-key"
         private const val MEMFD_THRESHOLD_BYTES = 256L * 1024L * 1024L
+        private const val MAX_MANIFEST_BYTES = 1024 * 1024
+        private const val MAX_BINDING_BYTES = 64 * 1024
+        private const val MAX_SIG_BYTES = 256
+        private const val MAX_CHUNK_CIPHER_BYTES = 64 * 1024 * 1024
+        private const val MAX_CHUNK_COUNT = 65_536
+        private val MODEL_ID_RE = Regex("^[a-zA-Z0-9_-]{1,64}$")
         private val ROR3_LUT = ByteArray(256) { i -> (((i ushr 3) or (i shl 5)) and 0xff).toByte() }
         private val CHUNK_KEY_LABEL = "pmllm-chunk-key-v1".toByteArray(Charsets.US_ASCII)
         private val OBF_LABEL = "pmllm-obf-v1".toByteArray(Charsets.US_ASCII)
+
+        private fun policyRank(policy: String): Int = when (policy) {
+            "auditOnly" -> 0
+            "standardDevice" -> 1
+            "strictHardware" -> 2
+            else -> 1
+        }
+
+        private fun strongestPolicy(manifestPolicy: String, overridePolicy: String?): String {
+            if (overridePolicy.isNullOrBlank()) return manifestPolicy
+            return if (policyRank(overridePolicy) >= policyRank(manifestPolicy)) {
+                overridePolicy
+            } else {
+                manifestPolicy
+            }
+        }
     }
 
     fun register(messenger: BinaryMessenger) {
-        MethodChannel(messenger, "pocket/vault").setMethodCallHandler(::handle)
+        channel = MethodChannel(messenger, "pocket/vault").also {
+            it.setMethodCallHandler(::handle)
+        }
     }
 
-    private fun vaultDir(): File = File(activity.noBackupFilesDir, "vault").apply { mkdirs() }
+    private fun vaultDir(): File = File(appContext.noBackupFilesDir, "vault").apply { mkdirs() }
+
+    private fun isAppDebuggable(): Boolean =
+        (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
+    private fun resolveVaultFile(modelId: String, suffix: String = ".pmllm"): File {
+        if (!MODEL_ID_RE.matches(modelId)) {
+            throw VaultException("proprietaryInvalid", "Invalid proprietary model identifier")
+        }
+        val dir = vaultDir().canonicalFile
+        val target = File(dir, "$modelId$suffix").canonicalFile
+        if (target.parentFile != dir) {
+            throw VaultException("proprietaryInvalid", "Path traversal rejected for model identifier")
+        }
+        return target
+    }
+
+    private fun randomHexNonce(prefix: String): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        val hex = bytes.joinToString("") { "%02x".format(it) }
+        return "$prefix-$hex"
+    }
+
+    private fun postMain(action: () -> Unit) {
+        if (!disposed.get()) {
+            mainHandler.post {
+                if (!disposed.get()) action()
+            }
+        }
+    }
+
+    private fun executeOn(
+        executor: java.util.concurrent.ExecutorService,
+        result: MethodChannel.Result,
+        defaultErrorCode: String,
+        block: () -> Any?,
+    ) {
+        if (disposed.get()) {
+            result.error("disposed", "ProprietaryVault disposed", null)
+            return
+        }
+        try {
+            executor.execute {
+                if (disposed.get()) return@execute
+                try {
+                    val value = block()
+                    postMain { runCatching { result.success(value) } }
+                } catch (e: VaultException) {
+                    Log.w(TAG, "Vault error [${e.code}]: ${e.message}")
+                    postMain { runCatching { result.error(e.code, e.message, null) } }
+                } catch (e: Exception) {
+                    val code = if (isNoSpaceError(e)) "notEnoughSpace" else defaultErrorCode
+                    Log.e(TAG, "Vault failure [$code]: ${e.message}", e)
+                    postMain { runCatching { result.error(code, e.message, null) } }
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            result.error("disposed", e.message, null)
+        }
+    }
+
+    private fun isNoSpaceError(t: Throwable?): Boolean {
+        var cur: Throwable? = t
+        while (cur != null) {
+            if (cur is ErrnoException && cur.errno == OsConstants.ENOSPC) return true
+            val msg = cur.message?.lowercase() ?: ""
+            if (cur is IOException && (msg.contains("enospc") || msg.contains("no space left"))) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
+    }
 
     private fun handle(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "attest" -> {
-                val nonce = call.argument<String>("nonce") ?: UUID.randomUUID().toString()
-                worker.execute {
-                    try {
-                        val report = runAttestation(nonce)
-                        activity.runOnUiThread { result.success(report) }
-                    } catch (e: Exception) {
-                        activity.runOnUiThread { result.error("attestationFailed", e.message, null) }
-                    }
-                }
+                val nonce = call.argument<String>("nonce")?.takeIf { it.isNotBlank() }
+                    ?: randomHexNonce("attest")
+                executeOn(infoWorker, result, "attestationFailed") { runAttestation(nonce) }
             }
             "importProprietary" -> {
-                val uri = Uri.parse(call.argument<String>("uri")!!)
-                val passphrase = call.argument<String>("passphrase") ?: DEFAULT_DEV_PASSPHRASE
-                val policyOverride = call.argument<String>("policyOverride")
-                worker.execute {
-                    try {
-                        val imported = importContainer(uri, passphrase, policyOverride)
-                        activity.runOnUiThread { result.success(imported) }
-                    } catch (e: VaultException) {
-                        activity.runOnUiThread { result.error(e.code, e.message, null) }
-                    } catch (e: Exception) {
-                        activity.runOnUiThread { result.error("proprietaryInvalid", e.message, null) }
+                val uriStr = call.argument<String>("uri")
+                if (uriStr.isNullOrBlank()) {
+                    result.error("importFailed", "Missing container URI", null)
+                    return
+                }
+                val providedPassphrase = call.argument<String>("passphrase")
+                val passphrase = when {
+                    !providedPassphrase.isNullOrEmpty() -> providedPassphrase
+                    isAppDebuggable() -> DEFAULT_DEV_PASSPHRASE
+                    else -> {
+                        result.error("proprietaryInvalid", "Provisioning passphrase required in release builds", null)
+                        return
                     }
+                }
+                val policyOverride = call.argument<String>("policyOverride")
+                val uri = Uri.parse(uriStr)
+                executeOn(cryptoWorker, result, "proprietaryInvalid") {
+                    importContainer(uri, passphrase, policyOverride)
                 }
             }
             "openEphemeral" -> {
-                val modelId = call.argument<String>("modelId")!!
-                val nonce = call.argument<String>("nonce") ?: UUID.randomUUID().toString()
+                val modelId = call.argument<String>("modelId")
+                if (modelId.isNullOrBlank()) {
+                    result.error("proprietaryInvalid", "Missing modelId", null)
+                    return
+                }
+                val nonce = call.argument<String>("nonce")?.takeIf { it.isNotBlank() }
+                    ?: randomHexNonce("open")
                 val policyOverride = call.argument<String>("policyOverride")
-                worker.execute {
-                    try {
-                        val opened = openEphemeralContainer(modelId, nonce, policyOverride)
-                        activity.runOnUiThread { result.success(opened) }
-                    } catch (e: VaultException) {
-                        activity.runOnUiThread { result.error(e.code, e.message, null) }
-                    } catch (e: Exception) {
-                        activity.runOnUiThread { result.error("proprietaryInvalid", e.message, null) }
-                    }
+                executeOn(cryptoWorker, result, "proprietaryInvalid") {
+                    openEphemeralContainer(modelId, nonce, policyOverride)
                 }
             }
             "closeEphemeral" -> {
                 val handleId = call.argument<String>("handleId")
-                if (handleId != null) {
-                    openHandles.remove(handleId)?.close()
+                executeOn(infoWorker, result, "proprietaryInvalid") {
+                    if (handleId != null) {
+                        val pfd = openHandles.remove(handleId)
+                        runCatching { pfd?.close() }.onFailure { e ->
+                            Log.w(TAG, "Failed closing ephemeral FD: ${e.message}")
+                        }
+                    }
+                    null
                 }
-                result.success(null)
             }
             "removeProprietary" -> {
-                val modelId = call.argument<String>("modelId")!!
-                worker.execute {
-                    File(vaultDir(), "$modelId.pmllm").delete()
+                val modelId = call.argument<String>("modelId")
+                if (modelId.isNullOrBlank()) {
+                    result.error("proprietaryInvalid", "Missing modelId", null)
+                    return
+                }
+                executeOn(cryptoWorker, result, "proprietaryInvalid") {
+                    resolveVaultFile(modelId).delete()
                     deleteKeystoreKey("pmllm_vault_$modelId")
-                    activity.runOnUiThread { result.success(null) }
+                    null
                 }
             }
-            "memoryStats" -> result.success(readMemoryStats())
-            "hardwareInfo" -> result.success(readHardwareInfo())
+            "memoryStats" -> executeOn(infoWorker, result, "telemetryFailed") { readMemoryStats() }
+            "hardwareInfo" -> executeOn(infoWorker, result, "telemetryFailed") { readHardwareInfo() }
             else -> result.notImplemented()
         }
     }
@@ -163,33 +280,48 @@ class ProprietaryVault(private val activity: Activity) {
         var verifiedBootState = "UNKNOWN"
         var deviceLocked = false
         var hardwareBacked = false
+        var chainValid = false
+        var challengeVerified = false
 
+        var ks: KeyStore? = null
+        var generated = false
         try {
-            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            val generated = generateAttestationKey(alias, challenge, strongBox = true) ||
+            ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            generated = generateAttestationKey(alias, challenge, strongBox = true) ||
                 generateAttestationKey(alias, challenge, strongBox = false)
             if (generated) {
                 val chain = ks.getCertificateChain(alias)
                 if (chain != null && chain.isNotEmpty()) {
                     chainLength = chain.size
-                    val leaf = chain[0] as X509Certificate
-                    leafSha = sha256Hex(leaf.encoded)
-                    val ext = leaf.getExtensionValue(ATTESTATION_OID)
-                    if (ext != null) {
-                        val parsed = parseKeyAttestationExtension(ext)
-                        securityLevel = parsed.securityLevel
-                        verifiedBootState = parsed.verifiedBootState
-                        deviceLocked = parsed.deviceLocked
-                        hardwareBacked = securityLevel == "TEE" || securityLevel == "STRONGBOX"
+                    val x509Chain = chain.mapNotNull { it as? X509Certificate }
+                    chainValid = verifyCertChainSignatures(x509Chain)
+                    val leaf = x509Chain.firstOrNull()
+                    if (leaf != null) {
+                        leafSha = sha256Hex(leaf.encoded)
+                        val ext = leaf.getExtensionValue(ATTESTATION_OID)
+                        if (ext != null) {
+                            val parsed = parseKeyAttestationExtension(ext)
+                            securityLevel = parsed.securityLevel
+                            verifiedBootState = parsed.verifiedBootState
+                            deviceLocked = parsed.deviceLocked
+                            challengeVerified = parsed.challenge?.contentEquals(challenge) == true
+                            hardwareBacked = (securityLevel == "TEE" || securityLevel == "STRONGBOX") &&
+                                chainValid && challengeVerified
+                        }
                     }
                 }
             }
-            ks.deleteEntry(alias)
-        } catch (_: Exception) {
-            // Retain conservative defaults when keystore attestation is unavailable.
+        } catch (e: Exception) {
+            Log.w(TAG, "Keystore attestation fallback: ${e.message}")
+        } finally {
+            if (generated && ks != null) {
+                runCatching { ks.deleteEntry(alias) }.onFailure { e ->
+                    Log.w(TAG, "Failed deleting transient attestation key: ${e.message}")
+                }
+            }
         }
 
-        val isDebuggable = (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val isDebuggable = isAppDebuggable()
         val isEmulator = detectEmulator()
         val rootIndicators = detectRootIndicators()
         val signingCertSha = readSigningCertSha256()
@@ -202,12 +334,25 @@ class ProprietaryVault(private val activity: Activity) {
             "isEmulator" to isEmulator,
             "rootIndicators" to rootIndicators,
             "appSigningCertSha256" to signingCertSha,
-            "certificateChainLength" to chainLength,
+            "certificateChainLength" to if (chainValid) chainLength else 0,
             "leafCertSha256" to leafSha,
-            "challengeNonce" to nonce,
+            "challengeNonce" to if (challengeVerified || chainLength == 0) nonce else "",
             "hardwareBacked" to hardwareBacked,
             "timestampMs" to System.currentTimeMillis(),
         )
+    }
+
+    private fun verifyCertChainSignatures(chain: List<X509Certificate>): Boolean {
+        if (chain.isEmpty()) return false
+        return try {
+            for (i in 0 until chain.size - 1) {
+                chain[i].verify(chain[i + 1].publicKey)
+            }
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Attestation certificate chain verification failed: ${e.message}")
+            false
+        }
     }
 
     private fun generateAttestationKey(alias: String, challenge: ByteArray, strongBox: Boolean): Boolean {
@@ -217,7 +362,7 @@ class ProprietaryVault(private val activity: Activity) {
                 .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
                 .setDigests(KeyProperties.DIGEST_SHA256)
                 .setAttestationChallenge(challenge)
-            if (strongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (strongBox) {
                 builder.setIsStrongBoxBacked(true)
             }
             kpg.initialize(builder.build())
@@ -232,27 +377,28 @@ class ProprietaryVault(private val activity: Activity) {
         val securityLevel: String,
         val verifiedBootState: String,
         val deviceLocked: Boolean,
+        val challenge: ByteArray?,
     )
 
     /**
-     * Minimal ASN.1 DER parser for Android Key Attestation extension
+     * Bounded ASN.1 DER parser for Android Key Attestation extension
      * (OID 1.3.6.1.4.1.11129.2.1.17 -> OCTET STRING wrapping KeyDescription SEQUENCE).
      */
     private fun parseKeyAttestationExtension(rawExtension: ByteArray): ParsedAttestation {
         return try {
             val outer = readDerNode(rawExtension, 0)
-            // Extension value is wrapped in an OCTET STRING (tag 0x04).
             val seqBytes = if (outer.tag == 0x04) outer.value else rawExtension
             val rootSeq = readDerNode(seqBytes, 0)
             if (rootSeq.tag != 0x30) {
-                return ParsedAttestation("SOFTWARE", "UNKNOWN", false)
+                return ParsedAttestation("SOFTWARE", "UNKNOWN", false, null)
             }
             val children = readDerChildren(rootSeq.value)
             // KeyDescription: [0]=attestationVersion, [1]=attestationSecurityLevel (ENUM),
             // [2]=keymasterVersion, [3]=keymasterSecurityLevel (ENUM),
-            // [6]=softwareEnforced, [7]=teeEnforced
+            // [4]=attestationChallenge (OCTET STRING), [6]=softwareEnforced, [7]=teeEnforced
             val attLevel = children.getOrNull(1)?.intValue() ?: 0
             val kmLevel = children.getOrNull(3)?.intValue() ?: attLevel
+            val challengeBytes = children.getOrNull(4)?.value
             val levelName = when (minOf(attLevel, kmLevel)) {
                 2 -> "STRONGBOX"
                 1 -> "TEE"
@@ -260,14 +406,13 @@ class ProprietaryVault(private val activity: Activity) {
             }
             var verifiedBoot = "UNKNOWN"
             var locked = false
-            // Search teeEnforced (index 7) for tag 704 (RootOfTrust).
             val teeAuth = children.getOrNull(7)
             if (teeAuth != null && teeAuth.tag == 0x30) {
                 for (entry in readDerChildren(teeAuth.value)) {
                     if (entry.contextTag == 704) {
                         val rotSeq = readDerNode(entry.value, 0)
                         val rotFields = readDerChildren(rotSeq.value)
-                        locked = rotFields.getOrNull(1)?.value?.firstOrNull()?.toInt() != 0
+                        locked = (rotFields.getOrNull(1)?.value?.firstOrNull()?.toInt() ?: 0) != 0
                         verifiedBoot = when (rotFields.getOrNull(2)?.intValue()) {
                             0 -> "VERIFIED"
                             1 -> "SELF_SIGNED"
@@ -278,9 +423,10 @@ class ProprietaryVault(private val activity: Activity) {
                     }
                 }
             }
-            ParsedAttestation(levelName, verifiedBoot, locked)
-        } catch (_: Exception) {
-            ParsedAttestation("SOFTWARE", "UNKNOWN", false)
+            ParsedAttestation(levelName, verifiedBoot, locked, challengeBytes)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed parsing attestation DER extension: ${e.message}")
+            ParsedAttestation("SOFTWARE", "UNKNOWN", false, null)
         }
     }
 
@@ -299,13 +445,16 @@ class ProprietaryVault(private val activity: Activity) {
 
     private fun readDerNode(data: ByteArray, offset: Int): DerNode {
         var pos = offset
+        if (pos < 0 || pos >= data.size) throw IllegalArgumentException("Truncated DER tag")
         val first = data[pos++].toInt() and 0xff
         var contextTag = -1
         if ((first and 0xc0) == 0x80) {
             val low = first and 0x1f
             contextTag = if (low == 0x1f) {
                 var t = 0
+                var steps = 0
                 while (true) {
+                    if (pos >= data.size || steps++ >= 4) throw IllegalArgumentException("Malformed DER high tag")
                     val b = data[pos++].toInt() and 0xff
                     t = (t shl 7) or (b and 0x7f)
                     if ((b and 0x80) == 0) break
@@ -313,14 +462,21 @@ class ProprietaryVault(private val activity: Activity) {
                 t
             } else low
         }
+        if (pos >= data.size) throw IllegalArgumentException("Truncated DER length")
         val lenByte = data[pos++].toInt() and 0xff
         val length = if ((lenByte and 0x80) == 0) {
             lenByte
         } else {
             val count = lenByte and 0x7f
+            if (count == 0 || count > 4 || pos + count > data.size) {
+                throw IllegalArgumentException("Invalid DER length octet count $count")
+            }
             var l = 0
             for (i in 0 until count) l = (l shl 8) or (data[pos++].toInt() and 0xff)
             l
+        }
+        if (length < 0 || length > data.size - pos) {
+            throw IllegalArgumentException("DER node length out of bounds")
         }
         val value = data.copyOfRange(pos, pos + length)
         return DerNode(first, contextTag, value, pos + length)
@@ -359,11 +515,12 @@ class ProprietaryVault(private val activity: Activity) {
 
     private fun readSigningCertSha256(): String {
         return try {
-            val pm = activity.packageManager
-            val info = pm.getPackageInfo(activity.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            val pm = appContext.packageManager
+            val info = pm.getPackageInfo(appContext.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
             val sig = info.signingInfo?.apkContentsSigners?.firstOrNull()
             if (sig != null) sha256Hex(sig.toByteArray()) else ""
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed reading signing certificate: ${e.message}")
             ""
         }
     }
@@ -389,6 +546,9 @@ class ProprietaryVault(private val activity: Activity) {
             throw VaultException("attestationFailed", "Missing Android Keystore attestation chain")
         }
         if (policy == "strictHardware") {
+            if (chainLen < 2) {
+                throw VaultException("attestationFailed", "Hardware attestation requires a valid certificate chain (len >= 2)")
+            }
             if (report["hardwareBacked"] != true) {
                 throw VaultException("attestationFailed", "Hardware TEE/StrongBox attestation required (got ${report["securityLevel"]})")
             }
@@ -403,8 +563,26 @@ class ProprietaryVault(private val activity: Activity) {
 
     // --- 2. Container Import, Signature Verification & Hardware Keystore Re-Wrap ---
 
+    private fun resolveTrustedPublisherKey(manifestPubKeyB64: String): String {
+        val pinnedRaw = BuildConfig.PMLLM_PINNED_PUBLISHER_SPKI.trim()
+        val pinnedKeys = pinnedRaw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        if (pinnedKeys.isNotEmpty()) {
+            val matched = pinnedKeys.firstOrNull { it == manifestPubKeyB64.trim() }
+                ?: throw VaultException("proprietaryInvalid", "Publisher public key is not in trusted pinned key set")
+            return matched
+        }
+        if (!isAppDebuggable()) {
+            throw VaultException(
+                "proprietaryInvalid",
+                "Release build has no pinned publisher public key configured (PMLLM_PINNED_PUBLISHER_SPKI)",
+            )
+        }
+        return manifestPubKeyB64
+    }
+
     private fun verifyManifestSignature(manifestBytes: ByteArray, signatureDer: ByteArray, pubKeyB64: String) {
-        val spki = Base64.decode(pubKeyB64, Base64.NO_WRAP)
+        val trustedKeyB64 = resolveTrustedPublisherKey(pubKeyB64)
+        val spki = Base64.decode(trustedKeyB64, Base64.NO_WRAP)
         val pubKey = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(spki))
         val verifier = Signature.getInstance("SHA256withECDSA")
         verifier.initVerify(pubKey)
@@ -413,6 +591,9 @@ class ProprietaryVault(private val activity: Activity) {
             throw VaultException("proprietaryInvalid", "Publisher ECDSA signature verification failed")
         }
     }
+
+    private fun bindingAad(modelId: String, manifestSha256: String, policy: String): ByteArray =
+        "pmllm-binding-v1|$modelId|$manifestSha256|$policy".toByteArray(Charsets.UTF_8)
 
     private fun getOrCreateKeystoreAesKey(alias: String): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -434,7 +615,8 @@ class ProprietaryVault(private val activity: Activity) {
         try {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             if (ks.containsAlias(alias)) ks.deleteEntry(alias)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed deleting keystore alias $alias: ${e.message}")
         }
     }
 
@@ -443,12 +625,17 @@ class ProprietaryVault(private val activity: Activity) {
         val iv = Base64.decode(manifest.getString("dekIv"), Base64.NO_WRAP)
         val salt = Base64.decode(manifest.getString("dekSalt"), Base64.NO_WRAP)
         val kdf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        val kekBytes = kdf.generateSecret(PBEKeySpec(passphrase.toCharArray(), salt, 100_000, 256)).encoded
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(kekBytes, "AES"), GCMParameterSpec(128, iv))
-        val dek = cipher.doFinal(wrapped)
-        kekBytes.fill(0)
-        return dek
+        val pbeSpec = PBEKeySpec(passphrase.toCharArray(), salt, 100_000, 256)
+        var kekBytes: ByteArray? = null
+        return try {
+            kekBytes = kdf.generateSecret(pbeSpec).encoded
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(kekBytes, "AES"), GCMParameterSpec(128, iv))
+            cipher.doFinal(wrapped)
+        } finally {
+            pbeSpec.clearPassword()
+            kekBytes?.fill(0)
+        }
     }
 
     private fun importContainer(
@@ -456,7 +643,7 @@ class ProprietaryVault(private val activity: Activity) {
         passphrase: String,
         policyOverride: String?,
     ): Map<String, Any> {
-        val input = activity.contentResolver.openInputStream(uri)
+        val input = appContext.contentResolver.openInputStream(uri)
             ?: throw VaultException("importFailed", "Unable to open proprietary container URI")
         input.use { raw ->
             val dataIn = DataInputStream(BufferedInputStream(raw, 256 * 1024))
@@ -466,12 +653,15 @@ class ProprietaryVault(private val activity: Activity) {
                 throw VaultException("proprietaryInvalid", "Invalid .pmllm magic header")
             }
             val manifestLen = dataIn.readInt()
-            if (manifestLen <= 0 || manifestLen > 1024 * 1024) {
+            if (manifestLen <= 0 || manifestLen > MAX_MANIFEST_BYTES) {
                 throw VaultException("proprietaryInvalid", "Invalid manifest length")
             }
             val manifestBytes = ByteArray(manifestLen)
             dataIn.readFully(manifestBytes)
             val sigLen = dataIn.readUnsignedShort()
+            if (sigLen <= 0 || sigLen > MAX_SIG_BYTES) {
+                throw VaultException("proprietaryInvalid", "Invalid signature length")
+            }
             val sigDer = ByteArray(sigLen)
             dataIn.readFully(sigDer)
 
@@ -479,33 +669,56 @@ class ProprietaryVault(private val activity: Activity) {
             verifyManifestSignature(manifestBytes, sigDer, manifest.getString("publisherPubKeySpki"))
 
             val modelId = manifest.getString("id")
-            val effectivePolicy = policyOverride ?: manifest.optString("policy", "standardDevice")
+            val dest = resolveVaultFile(modelId)
+            val stage = resolveVaultFile(modelId, ".pmllm.tmp")
+
+            val expiresAtMs = manifest.optLong("expiresAtMs", 0L)
+            if (expiresAtMs > 0L && System.currentTimeMillis() > expiresAtMs) {
+                throw VaultException("attestationFailed", "Proprietary model license expired")
+            }
+
+            val obfSalt = Base64.decode(manifest.getString("obfuscationSalt"), Base64.NO_WRAP)
+            if (obfSalt.size != 32) {
+                throw VaultException("proprietaryInvalid", "Invalid obfuscation salt length")
+            }
+            val chunkCount = manifest.getInt("chunkCount")
+            if (chunkCount <= 0 || chunkCount > MAX_CHUNK_COUNT) {
+                throw VaultException("proprietaryInvalid", "Invalid chunk count")
+            }
+
+            val manifestPolicy = manifest.optString("policy", "standardDevice")
+            val effectivePolicy = strongestPolicy(manifestPolicy, policyOverride)
             val expectedCert = manifest.optString("expectedSigningCert", "")
-            val attestation = runAttestation("import-$modelId-${System.currentTimeMillis()}")
+            val attestation = runAttestation(randomHexNonce("import-$modelId"))
             enforcePolicy(effectivePolicy, expectedCert.ifEmpty { null }, attestation)
 
-            // Unwrap transport DEK and immediately re-wrap inside Android Keystore.
-            val dek = unwrapTransportDek(manifest, passphrase)
-            val ksKey = getOrCreateKeystoreAesKey("pmllm_vault_$modelId")
-            val wrapCipher = Cipher.getInstance("AES/GCM/NoPadding")
-            wrapCipher.init(Cipher.ENCRYPT_MODE, ksKey)
-            val rewrappedDek = wrapCipher.doFinal(dek)
-            val rewrappedIv = wrapCipher.iv
-            dek.fill(0)
+            val manifestSha256 = sha256Hex(manifestBytes)
+            val ksAlias = "pmllm_vault_$modelId"
 
-            // Write device-bound vault container into noBackupFilesDir/vault/
-            // Keep original manifestBytes + sigDer intact for future signature verification,
-            // and store Keystore re-wrapped DEK in a separate device-binding header block.
+            // Unwrap transport DEK and immediately re-wrap inside Android Keystore with AAD binding.
+            val dek = unwrapTransportDek(manifest, passphrase)
+            val rewrappedDek: ByteArray
+            val rewrappedIv: ByteArray
+            try {
+                val ksKey = getOrCreateKeystoreAesKey(ksAlias)
+                val wrapCipher = Cipher.getInstance("AES/GCM/NoPadding")
+                wrapCipher.init(Cipher.ENCRYPT_MODE, ksKey)
+                wrapCipher.updateAAD(bindingAad(modelId, manifestSha256, effectivePolicy))
+                rewrappedDek = wrapCipher.doFinal(dek)
+                rewrappedIv = wrapCipher.iv
+            } finally {
+                dek.fill(0)
+            }
+
             val binding = JSONObject().apply {
-                put("keystoreAlias", "pmllm_vault_$modelId")
+                put("keystoreAlias", ksAlias)
                 put("wrappedDek", Base64.encodeToString(rewrappedDek, Base64.NO_WRAP))
                 put("dekIv", Base64.encodeToString(rewrappedIv, Base64.NO_WRAP))
                 put("policy", effectivePolicy)
+                put("aadVersion", 1)
                 put("importedAt", System.currentTimeMillis())
             }.toString().toByteArray(Charsets.UTF_8)
 
-            val dest = File(vaultDir(), "$modelId.pmllm")
-            val stage = File(vaultDir(), "$modelId.pmllm.tmp")
             try {
                 DataOutputStream(BufferedOutputStream(FileOutputStream(stage), 256 * 1024)).use { out ->
                     out.write(MAGIC)
@@ -515,12 +728,10 @@ class ProprietaryVault(private val activity: Activity) {
                     out.write(sigDer)
                     out.writeInt(binding.size)
                     out.write(binding)
-                    // Copy encrypted/obfuscated chunk frames untouched.
-                    val chunkCount = manifest.getInt("chunkCount")
                     val copyBuf = ByteArray(256 * 1024)
                     for (i in 0 until chunkCount) {
                         val cipherLen = dataIn.readInt()
-                        if (cipherLen <= 16 || cipherLen > 64 * 1024 * 1024) {
+                        if (cipherLen <= 16 || cipherLen > MAX_CHUNK_CIPHER_BYTES) {
                             throw VaultException("proprietaryInvalid", "Corrupt chunk length at $i")
                         }
                         val iv = ByteArray(12)
@@ -536,8 +747,10 @@ class ProprietaryVault(private val activity: Activity) {
                         }
                     }
                 }
-                if (dest.exists()) dest.delete()
-                check(stage.renameTo(dest)) { "Failed to promote vault container" }
+                // Atomic POSIX rename replaces any previous container without a delete window.
+                if (!stage.renameTo(dest)) {
+                    throw IOException("Failed to promote vault container atomically")
+                }
             } catch (e: Exception) {
                 stage.delete()
                 throw e
@@ -566,7 +779,7 @@ class ProprietaryVault(private val activity: Activity) {
         nonce: String,
         policyOverride: String?,
     ): Map<String, Any> {
-        val vaultFile = File(vaultDir(), "$modelId.pmllm")
+        val vaultFile = resolveVaultFile(modelId)
         if (!vaultFile.exists()) {
             throw VaultException("proprietaryInvalid", "Vault container not found for $modelId")
         }
@@ -577,32 +790,50 @@ class ProprietaryVault(private val activity: Activity) {
                 throw VaultException("proprietaryInvalid", "Corrupt vault magic")
             }
             val manifestLen = dataIn.readInt()
+            if (manifestLen <= 0 || manifestLen > MAX_MANIFEST_BYTES) {
+                throw VaultException("proprietaryInvalid", "Invalid vault manifest length")
+            }
             val manifestBytes = ByteArray(manifestLen)
             dataIn.readFully(manifestBytes)
             val sigLen = dataIn.readUnsignedShort()
+            if (sigLen <= 0 || sigLen > MAX_SIG_BYTES) {
+                throw VaultException("proprietaryInvalid", "Invalid vault signature length")
+            }
             val sigDer = ByteArray(sigLen)
             dataIn.readFully(sigDer)
             val bindingLen = dataIn.readInt()
+            if (bindingLen <= 0 || bindingLen > MAX_BINDING_BYTES) {
+                throw VaultException("proprietaryInvalid", "Invalid vault binding length")
+            }
             val bindingBytes = ByteArray(bindingLen)
             dataIn.readFully(bindingBytes)
 
             val manifest = JSONObject(String(manifestBytes, Charsets.UTF_8))
             verifyManifestSignature(manifestBytes, sigDer, manifest.getString("publisherPubKeySpki"))
+            if (manifest.getString("id") != modelId) {
+                throw VaultException("proprietaryInvalid", "Vault container model ID mismatch")
+            }
             val binding = JSONObject(String(bindingBytes, Charsets.UTF_8))
 
-            val policy = policyOverride ?: binding.optString("policy", manifest.optString("policy", "standardDevice"))
+            val manifestPolicy = manifest.optString("policy", "standardDevice")
+            val bindingPolicy = strongestPolicy(manifestPolicy, binding.optString("policy", manifestPolicy))
+            val effectivePolicy = strongestPolicy(bindingPolicy, policyOverride)
             val expectedCert = manifest.optString("expectedSigningCert", "")
             val expiresAtMs = manifest.optLong("expiresAtMs", 0L)
             if (expiresAtMs > 0L && System.currentTimeMillis() > expiresAtMs) {
                 throw VaultException("attestationFailed", "Proprietary model license expired")
             }
             val attestation = runAttestation(nonce)
-            enforcePolicy(policy, expectedCert.ifEmpty { null }, attestation)
+            enforcePolicy(effectivePolicy, expectedCert.ifEmpty { null }, attestation)
 
             val decryptStartNs = System.nanoTime()
 
             // Unwrap DEK via non-exportable Android Keystore key.
+            val expectedAlias = "pmllm_vault_$modelId"
             val ksAlias = binding.getString("keystoreAlias")
+            if (ksAlias != expectedAlias) {
+                throw VaultException("proprietaryInvalid", "Keystore alias mismatch")
+            }
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             val ksKey = (ks.getKey(ksAlias, null) as? SecretKey)
                 ?: throw VaultException("attestationFailed", "Device Keystore key missing for $modelId")
@@ -612,47 +843,67 @@ class ProprietaryVault(private val activity: Activity) {
                 ksKey,
                 GCMParameterSpec(128, Base64.decode(binding.getString("dekIv"), Base64.NO_WRAP)),
             )
+            if (binding.optInt("aadVersion", 0) >= 1) {
+                unwrap.updateAAD(bindingAad(modelId, sha256Hex(manifestBytes), bindingPolicy))
+            }
             val dek = unwrap.doFinal(Base64.decode(binding.getString("wrappedDek"), Base64.NO_WRAP))
 
             val plainBytes = manifest.getLong("plainBytes")
             val expectedSha = manifest.getString("plainSha256")
             val chunkCount = manifest.getInt("chunkCount")
+            if (plainBytes < 0 || chunkCount <= 0 || chunkCount > MAX_CHUNK_COUNT) {
+                dek.fill(0)
+                throw VaultException("proprietaryInvalid", "Corrupt vault chunk metadata")
+            }
             val obfSalt = Base64.decode(manifest.getString("obfuscationSalt"), Base64.NO_WRAP)
+            if (obfSalt.size != 32) {
+                dek.fill(0)
+                throw VaultException("proprietaryInvalid", "Invalid obfuscation salt length")
+            }
 
-            // Allocate anonymous unlinked FD (zero visible file on disk) and pre-size.
             val pfd = allocateAnonymousFd(modelId, plainBytes)
+            var cipherBuf = ByteArray(0)
+            var plainBuf = ByteArray(0)
             try {
                 val digest = MessageDigest.getInstance("SHA-256")
                 val helperMd = MessageDigest.getInstance("SHA-256")
                 val dec = Cipher.getInstance("AES/GCM/NoPadding")
                 val iv = ByteArray(12)
                 val idxBuf = ByteArray(4)
-                var cipherBuf = ByteArray(0)
                 var written = 0L
                 val outStream = FileOutputStream(pfd.fileDescriptor)
                 for (index in 0 until chunkCount) {
                     val cipherLen = dataIn.readInt()
+                    if (cipherLen <= 16 || cipherLen > MAX_CHUNK_CIPHER_BYTES) {
+                        throw VaultException("proprietaryInvalid", "Corrupt chunk length at $index")
+                    }
                     dataIn.readFully(iv)
                     if (cipherBuf.size < cipherLen) {
                         cipherBuf = ByteArray(cipherLen)
+                    }
+                    val maxPlainLen = cipherLen - 16
+                    if (plainBuf.size < maxPlainLen) {
+                        plainBuf.fill(0)
+                        plainBuf = ByteArray(maxPlainLen)
                     }
                     dataIn.readFully(cipherBuf, 0, cipherLen)
 
                     writeIntBe(idxBuf, index)
                     val chunkKey = deriveChunkKey(helperMd, dek, idxBuf, obfSalt)
-                    dec.init(Cipher.DECRYPT_MODE, SecretKeySpec(chunkKey, "AES"), GCMParameterSpec(128, iv))
-                    val obfPlain = dec.doFinal(cipherBuf, 0, cipherLen)
-                    chunkKey.fill(0)
+                    val plainLen = try {
+                        dec.init(Cipher.DECRYPT_MODE, SecretKeySpec(chunkKey, "AES"), GCMParameterSpec(128, iv))
+                        dec.doFinal(cipherBuf, 0, cipherLen, plainBuf, 0)
+                    } finally {
+                        chunkKey.fill(0)
+                    }
 
-                    deobfuscateInPlace(helperMd, obfPlain, idxBuf, obfSalt)
-                    digest.update(obfPlain)
-                    outStream.write(obfPlain)
-                    written += obfPlain.size
-                    // Immediately scrub decrypted plaintext weights from JVM heap.
-                    obfPlain.fill(0)
+                    deobfuscateInPlace(helperMd, plainBuf, plainLen, idxBuf, obfSalt)
+                    digest.update(plainBuf, 0, plainLen)
+                    outStream.write(plainBuf, 0, plainLen)
+                    written += plainLen
+                    plainBuf.fill(0, 0, plainLen)
                 }
                 outStream.flush()
-                dek.fill(0)
 
                 val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                 if (written != plainBytes || !actualSha.equals(expectedSha, ignoreCase = true)) {
@@ -660,9 +911,11 @@ class ProprietaryVault(private val activity: Activity) {
                 }
                 Os.lseek(pfd.fileDescriptor, 0L, OsConstants.SEEK_SET)
             } catch (e: Exception) {
-                dek.fill(0)
                 pfd.close()
                 throw e
+            } finally {
+                dek.fill(0)
+                plainBuf.fill(0)
             }
 
             val decryptMs = (System.nanoTime() - decryptStartNs) / 1_000_000.0
@@ -681,25 +934,36 @@ class ProprietaryVault(private val activity: Activity) {
     }
 
     private fun allocateAnonymousFd(modelId: String, plainBytes: Long): ParcelFileDescriptor {
-        if (plainBytes <= MEMFD_THRESHOLD_BYTES && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (plainBytes <= MEMFD_THRESHOLD_BYTES) {
+            var fd: FileDescriptor? = null
             try {
-                val fd: FileDescriptor = Os.memfd_create("pmllm_$modelId", 0)
+                fd = Os.memfd_create("pmllm_$modelId", 0)
                 runCatching { Os.ftruncate(fd, plainBytes) }
-                return ParcelFileDescriptor.dup(fd).also { Os.close(fd) }
-            } catch (_: Exception) {
-                // Fall back to immediately-unlinked anonymous cache FD.
+                return ParcelFileDescriptor.dup(fd)
+            } catch (e: Exception) {
+                Log.w(TAG, "memfd_create unavailable, falling back to unlinked FD: ${e.message}")
+            } finally {
+                if (fd != null) runCatching { Os.close(fd) }
             }
         }
-        val tmp = File(activity.cacheDir, ".pmllm_${UUID.randomUUID()}")
-        val raf = RandomAccessFile(tmp, "rw")
-        Os.chmod(tmp.path, 0x180) // 0600
-        runCatching { raf.setLength(plainBytes) }
-        val pfd = ParcelFileDescriptor.dup(raf.fd)
-        raf.close()
-        // Immediately unlink directory entry while holding open FD: zero named
-        // file on disk, kernel reclaims storage automatically on close/exit.
-        tmp.delete()
-        return pfd
+        val tmp = File(appContext.cacheDir, ".pmllm_${UUID.randomUUID()}")
+        var fd: FileDescriptor? = null
+        try {
+            // Create atomically with mode 0600 and immediately unlink before returning.
+            fd = Os.open(
+                tmp.path,
+                OsConstants.O_RDWR or OsConstants.O_CREAT or OsConstants.O_EXCL,
+                0x180,
+            )
+            tmp.delete()
+            runCatching { Os.ftruncate(fd, plainBytes) }
+            return ParcelFileDescriptor.dup(fd)
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
+        } finally {
+            if (fd != null) runCatching { Os.close(fd) }
+        }
     }
 
     private fun writeIntBe(buf: ByteArray, value: Int) {
@@ -726,6 +990,7 @@ class ProprietaryVault(private val activity: Activity) {
     private fun deobfuscateInPlace(
         md: MessageDigest,
         data: ByteArray,
+        length: Int,
         idxBuf: ByteArray,
         salt: ByteArray,
     ) {
@@ -736,8 +1001,7 @@ class ProprietaryVault(private val activity: Activity) {
         val mask = md.digest() // Always 32 bytes (SHA-256).
         val lut = ROR3_LUT
         var i = 0
-        val n = data.size
-        while (i < n) {
+        while (i < length) {
             val x = (data[i].toInt() xor mask[i and 31].toInt()) and 0xff
             data[i] = lut[x]
             i++
@@ -746,73 +1010,28 @@ class ProprietaryVault(private val activity: Activity) {
 
     // --- 4. Live Memory, Thermal & Hardware Capabilities ---
 
-    private fun readThermalStatus(): String {
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val pm = activity.getSystemService(Context.POWER_SERVICE) as PowerManager
-                when (pm.currentThermalStatus) {
-                    PowerManager.THERMAL_STATUS_NONE -> "NONE"
-                    PowerManager.THERMAL_STATUS_LIGHT -> "LIGHT"
-                    PowerManager.THERMAL_STATUS_MODERATE -> "MODERATE"
-                    PowerManager.THERMAL_STATUS_SEVERE -> "SEVERE"
-                    PowerManager.THERMAL_STATUS_CRITICAL -> "CRITICAL"
-                    PowerManager.THERMAL_STATUS_EMERGENCY -> "EMERGENCY"
-                    PowerManager.THERMAL_STATUS_SHUTDOWN -> "SHUTDOWN"
-                    else -> "UNKNOWN"
-                }
-            } else {
-                "UNSUPPORTED"
-            }
-        } catch (_: Exception) {
-            "UNKNOWN"
-        }
-    }
-
-    private fun readBatteryTempC(): Double? {
-        return try {
-            val intent = activity.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            val tenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
-            if (tenths != null && tenths != Int.MIN_VALUE && tenths > -500) tenths / 10.0 else null
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     private fun readMemoryStats(): Map<String, Any> {
-        var rssKb = 0L
-        var hwmKb = 0L
-        try {
-            File("/proc/self/status").forEachLine { line ->
-                when {
-                    line.startsWith("VmRSS:") -> rssKb = parseStatusKb(line)
-                    line.startsWith("VmHWM:") -> hwmKb = parseStatusKb(line)
-                }
-            }
-        } catch (_: Exception) {
-        }
-        val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memProc = DeviceTelemetry.readProcessMemoryKb()
+        val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
         val out = mutableMapOf<String, Any>(
-            "rssMb" to (rssKb / 1024.0),
-            "peakRssMb" to (hwmKb / 1024.0),
+            "rssMb" to (memProc.rssKb / 1024.0),
+            "peakRssMb" to (memProc.hwmKb / 1024.0),
             "availableRamMb" to (memInfo.availMem / (1024.0 * 1024.0)),
             "totalRamMb" to (memInfo.totalMem / (1024.0 * 1024.0)),
-            "thermalStatus" to readThermalStatus(),
+            "thermalStatus" to DeviceTelemetry.readThermalStatus(appContext),
         )
-        readBatteryTempC()?.let { out["batteryTempC"] = it }
+        DeviceTelemetry.readBatteryTempC(appContext)?.let { out["batteryTempC"] = it }
         return out
     }
 
-    private fun parseStatusKb(line: String): Long =
-        line.substringAfter(':').trim().split(Regex("\\s+")).firstOrNull()?.toLongOrNull() ?: 0L
-
     private fun readHardwareInfo(): Map<String, Any> {
-        val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
         val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else Build.HARDWARE
-        val vulkanFeature = activity.packageManager.systemAvailableFeatures
+        val vulkanFeature = appContext.packageManager.systemAvailableFeatures
             .firstOrNull { it.name == PackageManager.FEATURE_VULKAN_HARDWARE_VERSION }
         val vulkanVersion = if (vulkanFeature != null) {
             val v = vulkanFeature.version
@@ -830,9 +1049,9 @@ class ProprietaryVault(private val activity: Activity) {
             "availableRamMb" to (memInfo.availMem / (1024.0 * 1024.0)),
             "vulkanVersion" to vulkanVersion,
             "isEmulator" to detectEmulator(),
-            "thermalStatus" to readThermalStatus(),
+            "thermalStatus" to DeviceTelemetry.readThermalStatus(appContext),
         )
-        readBatteryTempC()?.let { out["batteryTempC"] = it }
+        DeviceTelemetry.readBatteryTempC(appContext)?.let { out["batteryTempC"] = it }
         return out
     }
 
@@ -840,8 +1059,12 @@ class ProprietaryVault(private val activity: Activity) {
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     fun dispose() {
+        if (!disposed.compareAndSet(false, true)) return
+        channel?.setMethodCallHandler(null)
+        channel = null
         openHandles.values.forEach { runCatching { it.close() } }
         openHandles.clear()
-        worker.shutdownNow()
+        cryptoWorker.shutdownNow()
+        infoWorker.shutdownNow()
     }
 }

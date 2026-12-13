@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.StatFs
+import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -14,14 +15,25 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : FlutterActivity() {
-    private val worker = Executors.newSingleThreadExecutor()
-    private val cancelled = AtomicBoolean(false)
+    companion object {
+        private const val TAG = "PocketMainActivity"
+    }
+
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "PocketFileImport").apply { isDaemon = true }
+    }
+    private val spaceWorker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "PocketSpaceCheck").apply { isDaemon = true }
+    }
+    private val activeCopyCancel = AtomicReference<AtomicBoolean?>(null)
     private lateinit var files: MethodChannel
     private lateinit var speech: SpeechBridge
     private lateinit var vault: ProprietaryVault
     private lateinit var health: SystemHealthMonitor
+    private var downloadListener: ((Map<String, Any?>) -> Unit)? = null
     private class InvalidArtifact : Exception()
     private var picking: MethodChannel.Result? = null
     private var askedNotificationPermission = false
@@ -43,14 +55,29 @@ class MainActivity : FlutterActivity() {
         vault = ProprietaryVault(this).also { it.register(messenger) }
         health = SystemHealthMonitor(this).also { it.register(messenger) }
         files = MethodChannel(messenger, "pocket/files")
-        ModelDownloadService.listener = { event ->
+        val myListener: (Map<String, Any?>) -> Unit = { event ->
             runOnUiThread {
-                runCatching { files.invokeMethod("downloadEvent", event) }
+                if (!isDestroyed) {
+                    runCatching { files.invokeMethod("downloadEvent", event) }
+                }
             }
         }
+        downloadListener = myListener
+        ModelDownloadService.listener = myListener
         files.setMethodCallHandler { call, result ->
             when (call.method) {
-                "space" -> result.success(StatFs(filesDir.path).availableBytes)
+                "space" -> {
+                    val path = filesDir.path
+                    spaceWorker.execute {
+                        try {
+                            val avail = StatFs(path).availableBytes
+                            runOnUiThread { runCatching { result.success(avail) } }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "StatFs failed: ${e.message}")
+                            runOnUiThread { runCatching { result.error("spaceFailed", e.message, null) } }
+                        }
+                    }
+                }
                 "enqueueDownload" -> {
                     val id = call.argument<String>("id")
                     val label = call.argument<String>("label") ?: id ?: "Model"
@@ -81,7 +108,7 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     requestNotificationPermissionIfNeeded()
-                    ModelDownloadService.enqueue(
+                    val enqueued = ModelDownloadService.enqueue(
                         applicationContext,
                         ModelDownloadService.DownloadJob(
                             id = id,
@@ -91,7 +118,7 @@ class MainActivity : FlutterActivity() {
                             rootDir = rootDir,
                         ),
                     )
-                    result.success(true)
+                    result.success(enqueued)
                 }
                 "cancelDownload" -> {
                     ModelDownloadService.cancelJob(call.argument<String>("id"))
@@ -103,7 +130,10 @@ class MainActivity : FlutterActivity() {
                 }
                 "downloadStatus" -> result.success(ModelDownloadService.snapshot())
                 "pick" -> {
-                    if (picking != null) { result.error("busy", "Picker already open", null); return@setMethodCallHandler }
+                    if (picking != null) {
+                        result.error("importFailed", "Picker already open", null)
+                        return@setMethodCallHandler
+                    }
                     picking = result
                     try {
                         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -112,30 +142,47 @@ class MainActivity : FlutterActivity() {
                         }, 792)
                     } catch (e: Exception) {
                         picking = null
+                        Log.w(TAG, "Document picker failed to launch: ${e.message}")
                         result.error("importFailed", e.message, null)
                     }
                 }
-                "cancel" -> { cancelled.set(true); result.success(null) }
+                "cancel" -> {
+                    activeCopyCancel.get()?.set(true)
+                    result.success(null)
+                }
                 "copy", "copyAdapter" -> {
                     val isAdapter = call.method == "copyAdapter"
-                    val uri = Uri.parse(requireNotNull(call.argument<String>("uri")))
-                    val dest = File(call.argument<String>("destination")!!)
-                    val sha = if (isAdapter) null else requireNotNull(call.argument<String>("sha"))
-                    val size = call.argument<Number>("bytes")!!.toLong()
+                    val uriStr = call.argument<String>("uri")
+                    val destStr = call.argument<String>("destination")
+                    val sha = if (isAdapter) null else call.argument<String>("sha")
+                    val size = call.argument<Number>("bytes")?.toLong()
+                    if (uriStr.isNullOrBlank() || destStr.isNullOrBlank() || size == null || (!isAdapter && sha == null)) {
+                        result.error("importFailed", "Missing required copy parameters", null)
+                        return@setMethodCallHandler
+                    }
+                    val token = AtomicBoolean(false)
+                    if (!activeCopyCancel.compareAndSet(null, token)) {
+                        result.error("importFailed", "Another file import is already running", null)
+                        return@setMethodCallHandler
+                    }
+                    val uri = Uri.parse(uriStr)
+                    val dest = File(destStr)
                     val alternateSize = call.argument<Number>("alternateBytes")?.toLong()
                     val alternateSha = call.argument<String>("alternateSha")
                     val maximumSize = maxOf(size, alternateSize ?: size)
-                    cancelled.set(false)
                     worker.execute {
                         try {
+                            dest.parentFile?.mkdirs()
                             val digest = MessageDigest.getInstance("SHA-256")
                             var total = 0L
                             var last = 0L
-                            requireNotNull(contentResolver.openInputStream(uri)).use { input ->
+                            val stream = contentResolver.openInputStream(uri)
+                                ?: throw IllegalStateException("Unable to open selected document URI")
+                            stream.use { input ->
                                 dest.outputStream().buffered().use { output ->
                                     val buffer = ByteArray(1024 * 1024)
                                     while (true) {
-                                        check(!cancelled.get()) { "Import cancelled" }
+                                        check(!token.get()) { "Import cancelled" }
                                         val n = input.read(buffer)
                                         if (n < 0) break
                                         total += n
@@ -145,7 +192,11 @@ class MainActivity : FlutterActivity() {
                                         if (total - last >= 16L * 1024 * 1024) {
                                             last = total
                                             val copied = total
-                                            runOnUiThread { files.invokeMethod("progress", copied) }
+                                            runOnUiThread {
+                                                if (!isDestroyed) {
+                                                    runCatching { files.invokeMethod("progress", copied) }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -154,7 +205,7 @@ class MainActivity : FlutterActivity() {
                             val primary = total == size && actual == sha
                             val alternate = total == alternateSize && actual == alternateSha
                             if (!isAdapter && !primary && !alternate) throw InvalidArtifact()
-                            runOnUiThread { result.success(if (isAdapter) actual else null) }
+                            runOnUiThread { runCatching { result.success(if (isAdapter) actual else null) } }
                         } catch (e: Exception) {
                             dest.delete()
                             val code = when {
@@ -162,7 +213,12 @@ class MainActivity : FlutterActivity() {
                                 isAdapter -> "invalidLoraAdapter"
                                 else -> "invalidWeightFile"
                             }
-                            runOnUiThread { result.error(code, null, null) }
+                            if (!token.get()) {
+                                Log.w(TAG, "Import failed [$code]: ${e.message}")
+                            }
+                            runOnUiThread { runCatching { result.error(code, e.message, null) } }
+                        } finally {
+                            activeCopyCancel.compareAndSet(token, null)
                         }
                     }
                 }
@@ -192,10 +248,20 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        ModelDownloadService.listener = null
+        val currentListener = downloadListener
+        if (currentListener != null && ModelDownloadService.listener === currentListener) {
+            ModelDownloadService.listener = null
+        }
+        downloadListener = null
+        picking?.success(null)
+        picking = null
+        activeCopyCancel.get()?.set(true)
+        if (::files.isInitialized) files.setMethodCallHandler(null)
+        if (::health.isInitialized) health.dispose()
         if (::speech.isInitialized) speech.dispose()
         if (::vault.isInitialized) vault.dispose()
         worker.shutdownNow()
+        spaceWorker.shutdownNow()
         super.onDestroy()
     }
 }

@@ -29,6 +29,8 @@
 		<string>en</string>
 		<string>vi</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Take photos to include in your local conversations.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Choose photos to include in your local conversations.</string>
 	<key>LSRequiresIPhoneOS</key>

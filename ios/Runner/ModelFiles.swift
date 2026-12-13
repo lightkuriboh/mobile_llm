@@ -1,10 +1,12 @@
 import CryptoKit
 import Flutter
+import OSLog
 import UIKit
 import UniformTypeIdentifiers
 
 /// Implements the shared pocket/files protocol with iOS Files providers.
-final class ModelFiles: NSObject, UIDocumentPickerDelegate {
+final class ModelFiles: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+  private let logger = Logger(subsystem: "dev.localchat.mobile_llm_app", category: "ModelFiles")
   private let worker = DispatchQueue(label: "dev.localchat.model-import", qos: .userInitiated)
   private var channel: FlutterMethodChannel?
   private var pickerReply: FlutterResult?
@@ -20,7 +22,11 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
   }
 
   private func handle(_ call: FlutterMethodCall, reply: @escaping FlutterResult) {
-    let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+      logger.error("Application Support directory unavailable")
+      reply(FlutterError(code: "importFailed", message: "Application Support directory unavailable", details: nil))
+      return
+    }
     switch call.method {
     case "prepareStorage":
       do {
@@ -31,24 +37,44 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
         try target.setResourceValues(values)
         reply(nil)
       } catch {
-        reply(FlutterError(code: "storageSetupFailed", message: nil, details: nil))
+        logger.error("Failed preparing iOS model storage: \(error.localizedDescription, privacy: .public)")
+        reply(FlutterError(code: "storageSetupFailed", message: error.localizedDescription, details: nil))
       }
     case "space":
-      let attributes = try? FileManager.default.attributesOfFileSystem(forPath: support.path)
-      reply(attributes?[.systemFreeSize] as? NSNumber)
+      worker.async { [weak self] in
+        let available: NSNumber?
+        do {
+          try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+          let values = try support.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+          if let capacity = values.volumeAvailableCapacityForImportantUsage {
+            available = NSNumber(value: capacity)
+          } else {
+            let attrs = try FileManager.default.attributesOfFileSystem(forPath: support.path)
+            available = attrs[.systemFreeSize] as? NSNumber
+          }
+        } catch {
+          self?.logger.warning("Failed reading available disk capacity: \(error.localizedDescription, privacy: .public)")
+          let attrs = try? FileManager.default.attributesOfFileSystem(forPath: support.path)
+          available = attrs?[.systemFreeSize] as? NSNumber
+        }
+        DispatchQueue.main.async {
+          reply(available)
+        }
+      }
     case "pick":
       let presenter = UIApplication.shared.connectedScenes
         .compactMap { $0 as? UIWindowScene }
         .first { $0.activationState == .foregroundActive }?
         .windows.first { $0.isKeyWindow }?.rootViewController
       guard pickerReply == nil, let presenter, presenter.presentedViewController == nil else {
-        reply(FlutterError(code: "importFailed", message: nil, details: nil))
+        reply(FlutterError(code: "importFailed", message: "Document picker unavailable or already open", details: nil))
         return
       }
       selectedURL = nil
       pickerReply = reply
       let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: false)
       picker.delegate = self
+      picker.presentationController?.delegate = self
       presenter.present(picker, animated: true)
     case "copy", "copyAdapter":
       let isAdapter = call.method == "copyAdapter"
@@ -59,7 +85,7 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
         isAdapter || arguments["sha"] is String,
         let bytes = arguments["bytes"] as? NSNumber
       else {
-        reply(FlutterError(code: "importFailed", message: nil, details: nil))
+        reply(FlutterError(code: "importFailed", message: "Invalid import parameters or concurrent transfer", details: nil))
         return
       }
       let sha = isAdapter ? nil : arguments["sha"] as? String
@@ -74,13 +100,16 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
       }
       let job = Transfer()
       transfer = job
-      worker.async { [self] in
+      worker.async { [weak self] in
+        guard let self else { return }
         let response: Any?
         do {
           let actual = try job.copy(
             source, to: destination, size: bytes.int64Value, digest: sha, alternate: alternate
           ) { count in
-            DispatchQueue.main.async { self.channel?.invokeMethod("progress", arguments: count) }
+            DispatchQueue.main.async { [weak self] in
+              self?.channel?.invokeMethod("progress", arguments: count)
+            }
           }
           response = isAdapter ? actual : nil
         } catch {
@@ -91,10 +120,15 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
           } else {
             code = "importFailed"
           }
-          response = FlutterError(code: code, message: nil, details: nil)
+          if case Transfer.Failure.cancelled = error {
+            // Expected user cancellation.
+          } else {
+            self.logger.error("Model import failed [\(code, privacy: .public)]: \(error.localizedDescription, privacy: .public)")
+          }
+          response = FlutterError(code: code, message: error.localizedDescription, details: nil)
         }
-        DispatchQueue.main.async {
-          self.transfer = nil
+        DispatchQueue.main.async { [weak self] in
+          self?.transfer = nil
           reply(response)
         }
       }
@@ -118,15 +152,35 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
     pickerReply = nil
   }
 
+  func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+    if let pending = pickerReply {
+      pickerReply = nil
+      pending(nil)
+    }
+  }
+
   final class Transfer {
     enum Failure: Error { case invalidFile, cancelled, readFailed }
     private let lock = NSLock()
     private var cancelled = false
+    private var activeCoordinator: NSFileCoordinator?
 
     func cancel() {
       lock.lock()
       cancelled = true
+      let coordinator = activeCoordinator
       lock.unlock()
+      coordinator?.cancel()
+    }
+
+    private func setCoordinator(_ coordinator: NSFileCoordinator?) {
+      lock.lock()
+      activeCoordinator = coordinator
+      let alreadyCancelled = cancelled
+      lock.unlock()
+      if alreadyCancelled {
+        coordinator?.cancel()
+      }
     }
 
     private func checkCancellation() throws {
@@ -144,13 +198,22 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
       defer { if scoped { source.stopAccessingSecurityScopedResource() } }
       var coordinationError: NSError?
       let coordinator = NSFileCoordinator()
+      setCoordinator(coordinator)
+      defer { setCoordinator(nil) }
       var outcome: Result<String, Error> = .failure(Failure.readFailed)
       coordinator.coordinate(readingItemAt: source, options: [], error: &coordinationError) { url in
         outcome = Result {
           try checkCancellation()
           let input = try FileHandle(forReadingFrom: url)
           defer { try? input.close() }
-          guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
+          try FileManager.default.createDirectory(
+            at: destination.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+          )
+          let attributes: [FileAttributeKey: Any] = [
+            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
+          ]
+          guard FileManager.default.createFile(atPath: destination.path, contents: nil, attributes: attributes) else {
             throw Failure.readFailed
           }
           let output = try FileHandle(forWritingTo: destination)
@@ -159,15 +222,22 @@ final class ModelFiles: NSObject, UIDocumentPickerDelegate {
           var count: Int64 = 0
           var lastReported: Int64 = 0
           let maximumSize = max(size, alternate?.size ?? size)
-          while let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty {
-            try checkCancellation()
-            count += Int64(chunk.count)
-            guard count <= maximumSize else { throw Failure.invalidFile }
-            try output.write(contentsOf: chunk)
-            hash.update(data: chunk)
-            if count - lastReported >= 16 * 1024 * 1024 {
-              progress(count)
-              lastReported = count
+          var done = false
+          while !done {
+            try autoreleasepool {
+              try checkCancellation()
+              guard let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty else {
+                done = true
+                return
+              }
+              count += Int64(chunk.count)
+              guard count <= maximumSize else { throw Failure.invalidFile }
+              try output.write(contentsOf: chunk)
+              hash.update(data: chunk)
+              if count - lastReported >= 16 * 1024 * 1024 {
+                progress(count)
+                lastReported = count
+              }
             }
           }
           try checkCancellation()
