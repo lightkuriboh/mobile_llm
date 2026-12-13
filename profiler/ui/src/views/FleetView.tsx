@@ -10,17 +10,24 @@ interface FleetViewProps {
 }
 
 export function FleetView({ devices, health, onRefresh }: FleetViewProps) {
-  const [selected, setSelected] = useState<DeviceSnapshot | null>(null);
+  const [selectedSerial, setSelectedSerial] = useState<string | null>(null);
   const [hostPort, setHostPort] = useState("");
-  const [wirelessMsg, setWirelessMsg] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
+  const [wirelessErr, setWirelessErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const wirelessDialogRef = useRef<HTMLDialogElement>(null);
 
+  const selected = devices.find((d) => d.serial === selectedSerial) ?? null;
+
   const handleToggleMock = async () => {
+    if (busy) return;
     setBusy(true);
+    setNotice(null);
     try {
       await profilerApi.toggleMock(!health?.mock_fleet_enabled);
       onRefresh();
+    } catch (err) {
+      setNotice({ text: `Failed to toggle mock fleet: ${String(err)}`, isError: true });
     } finally {
       setBusy(false);
     }
@@ -28,16 +35,39 @@ export function FleetView({ devices, health, onRefresh }: FleetViewProps) {
 
   const handleWirelessConnect = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!hostPort.trim()) return;
-    const res = await profilerApi.wirelessAdb({ host_port: hostPort.trim() });
-    setWirelessMsg(res.message);
-    if (res.ok) onRefresh();
+    if (!hostPort.trim() || busy) return;
+    setBusy(true);
+    setWirelessErr(null);
+    try {
+      const res = await profilerApi.wirelessAdb({ host_port: hostPort.trim() });
+      if (res.ok) {
+        wirelessDialogRef.current?.close();
+        setHostPort("");
+        setNotice({ text: res.message, isError: false });
+        onRefresh();
+      } else {
+        setWirelessErr(res.message);
+      }
+    } catch (err) {
+      setWirelessErr(String(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleTcpipHandoff = async (serial: string) => {
-    const res = await profilerApi.wirelessAdb({ serial, port: 5555 });
-    setWirelessMsg(`${serial}: ${res.message}`);
-    onRefresh();
+    if (busy) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await profilerApi.wirelessAdb({ serial, port: 5555 });
+      setNotice({ text: `${serial}: ${res.message}`, isError: !res.ok });
+      onRefresh();
+    } catch (err) {
+      setNotice({ text: `${serial}: ${String(err)}`, isError: true });
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -54,7 +84,10 @@ export function FleetView({ devices, health, onRefresh }: FleetViewProps) {
           <button
             type="button"
             className="btn"
-            onClick={() => wirelessDialogRef.current?.showModal()}
+            onClick={() => {
+              setWirelessErr(null);
+              wirelessDialogRef.current?.showModal();
+            }}
           >
             + Wireless ADB
           </button>
@@ -72,10 +105,13 @@ export function FleetView({ devices, health, onRefresh }: FleetViewProps) {
         </div>
       </div>
 
-      {wirelessMsg && (
-        <div className="alert ok" style={{ display: "flex", justifyContent: "space-between" }}>
-          <span>{wirelessMsg}</span>
-          <button type="button" className="btn sm" onClick={() => setWirelessMsg(null)}>
+      {notice && (
+        <div
+          className={`alert ${notice.isError ? "err" : "ok"}`}
+          style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}
+        >
+          <span>{notice.text}</span>
+          <button type="button" className="btn sm" onClick={() => setNotice(null)}>
             Dismiss
           </button>
         </div>
@@ -89,7 +125,12 @@ export function FleetView({ devices, health, onRefresh }: FleetViewProps) {
             or toggle the built-in <strong>Mock 3-Phone Lab</strong> (Pixel 10 Pro · Galaxy S25
             Ultra · Budget 6GB) to test multi-device matrices and Perfetto reports immediately.
           </p>
-          <button type="button" className="btn primary" onClick={handleToggleMock}>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={busy}
+            onClick={handleToggleMock}
+          >
             Enable Mock 3-Phone Lab Fleet
           </button>
         </div>
@@ -102,6 +143,14 @@ export function FleetView({ devices, health, onRefresh }: FleetViewProps) {
                 : (dev.battery_temp_c ?? 0) >= 36
                   ? "warn"
                   : "ok";
+            const stateClass =
+              dev.state === "running"
+                ? "accent"
+                : dev.state === "cooling_down"
+                  ? "warn"
+                  : dev.state === "error" || dev.state === "offline"
+                    ? "err"
+                    : "ok";
             return (
               <div key={dev.serial} className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
@@ -111,9 +160,7 @@ export function FleetView({ devices, health, onRefresh }: FleetViewProps) {
                       {dev.serial} · {dev.soc}
                     </div>
                   </div>
-                  <span className={`badge ${dev.state === "running" ? "accent" : dev.state === "cooling_down" ? "warn" : "ok"}`}>
-                    {dev.state}
-                  </span>
+                  <span className={`badge ${stateClass}`}>{dev.state}</span>
                 </div>
 
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
@@ -144,13 +191,18 @@ export function FleetView({ devices, health, onRefresh }: FleetViewProps) {
                 </div>
 
                 <div className="actions-row" style={{ marginTop: "auto", paddingTop: 6 }}>
-                  <button type="button" className="btn sm primary" onClick={() => setSelected(dev)}>
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    onClick={() => setSelectedSerial(dev.serial)}
+                  >
                     Inspect HW / SW
                   </button>
                   {dev.transport === "usb" && (
                     <button
                       type="button"
                       className="btn sm"
+                      disabled={busy}
                       onClick={() => handleTcpipHandoff(dev.serial)}
                     >
                       Switch to Wi-Fi ADB
@@ -178,7 +230,7 @@ export function FleetView({ devices, health, onRefresh }: FleetViewProps) {
         </p>
       </div>
 
-      <DeviceInspectorDrawer device={selected} onClose={() => setSelected(null)} />
+      <DeviceInspectorDrawer device={selected} onClose={() => setSelectedSerial(null)} />
 
       <dialog
         ref={wirelessDialogRef}
@@ -201,6 +253,7 @@ export function FleetView({ devices, health, onRefresh }: FleetViewProps) {
             Using Wireless ADB lets you unplug USB charging during runs to eliminate USB-charging
             heat and capture clean battery discharge power measurements.
           </p>
+          {wirelessErr && <div className="alert err">{wirelessErr}</div>}
           <div className="field" style={{ marginBottom: 14 }}>
             <label htmlFor="adb-host-port">Device IP : Port</label>
             <input
@@ -220,7 +273,7 @@ export function FleetView({ devices, health, onRefresh }: FleetViewProps) {
             >
               Cancel
             </button>
-            <button type="submit" className="btn primary">
+            <button type="submit" className="btn primary" disabled={busy}>
               Connect
             </button>
           </div>

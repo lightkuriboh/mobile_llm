@@ -1,8 +1,14 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
-import { openTraceInPerfettoUi, profilerApi, subscribeEvents } from "../api/client";
+import {
+  downloadRunExport,
+  openTraceInPerfettoUi,
+  profilerApi,
+  subscribeEvents,
+} from "../api/client";
 import { DeviceInspectorDrawer } from "../components/DeviceInspectorDrawer";
+import { ErrorBoundary } from "../components/ErrorBoundary";
 import { MultiTrackChart } from "../components/MultiTrackChart";
 import { SortableTable } from "../components/SortableTable";
 import type {
@@ -286,7 +292,7 @@ const mockItem: ItemExecution = {
       { name: "mllm_prefill", start_ms: 420, end_ms: 600 },
       { name: "mllm_decode_loop", start_ms: 630, end_ms: 2130 },
     ],
-    extracted_sql_metrics: {},
+    extracted_sql_metrics: { processor: "synthetic_mock_sql" },
   },
   started_at: "2026-12-06T00:00:00Z",
 };
@@ -423,8 +429,11 @@ const mockCompare: ComparisonReport = {
 
 class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
+  readyState = 1;
+  onopen: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
   onclose: (() => void) | null = null;
+  send = vi.fn();
   close = vi.fn();
   constructor(public url: string) {
     FakeWebSocket.instances.push(this);
@@ -470,6 +479,15 @@ beforeEach(() => {
       if (url.includes("/control")) return okJson({ ok: true });
       if (url.endsWith("/api/experiments")) return okJson(mockExperiments);
       if (url.endsWith("/api/runs")) return okJson(mockRuns);
+      if (url.includes("/export?")) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          blob: async () => new Blob(["exported-data"]),
+          text: async () => "exported-data",
+        } as Response;
+      }
       if (url.includes("/api/runs/run_")) return okJson(mockRuns[0]);
       if (url.endsWith("/api/compare")) return okJson(mockCompare);
       if (url.endsWith("/api/events/recent")) {
@@ -495,30 +513,48 @@ describe("API Client & Perfetto Deep-Link", () => {
 
     const received: unknown[] = [];
     const unsub = subscribeEvents((ev) => received.push(ev));
-    FakeWebSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: "ping", timestamp: "t" }) });
-    FakeWebSocket.instances[0].onmessage?.({ data: "bad-json" });
+    const ws = FakeWebSocket.instances[0];
+    // Server ping keepalives are answered with pong and NOT forwarded as UI events
+    ws.onmessage?.({ data: JSON.stringify({ type: "ping" }) });
+    expect(ws.send).toHaveBeenCalledWith("pong");
+    ws.onmessage?.({ data: JSON.stringify({ type: "run_started", seq: 1, timestamp: "2026-12-06T12:00:00Z" }) });
+    // Duplicate seq is ignored
+    ws.onmessage?.({ data: JSON.stringify({ type: "run_started", seq: 1, timestamp: "2026-12-06T12:00:00Z" }) });
+    ws.onmessage?.({ data: "bad-json" });
     expect(received).toHaveLength(1);
     unsub();
 
     const posted: unknown[] = [];
+    const fakeWin = {
+      closed: false,
+      postMessage: (msg: unknown) => {
+        posted.push(msg);
+        if (msg === "PING") {
+          // Untrusted origin is ignored
+          window.dispatchEvent(
+            new MessageEvent("message", { data: "PONG", origin: "https://evil.example" })
+          );
+          // Trusted Perfetto origin completes handshake
+          window.dispatchEvent(
+            new MessageEvent("message", {
+              data: "PONG",
+              origin: "https://ui.perfetto.dev",
+            })
+          );
+        }
+      },
+    };
     vi.stubGlobal(
       "open",
-      vi.fn(() => ({
-        postMessage: (msg: unknown) => {
-          posted.push(msg);
-          if (msg === "PING") {
-            window.dispatchEvent(new MessageEvent("message", { data: "PONG" }));
-          }
-        },
-      }))
+      vi.fn(() => fakeWin)
     );
     const msg = await openTraceInPerfettoUi("trc_1", "Test Trace", 1.0, 2.0);
     expect(msg).toContain("Perfetto UI");
     expect(posted.length).toBeGreaterThanOrEqual(2);
 
-    // Popup blocked path
+    // Popup blocked path rejects cleanly
     vi.stubGlobal("open", vi.fn(() => null));
-    expect(await openTraceInPerfettoUi("trc_1", "Blocked")).toContain("Popup blocked");
+    await expect(openTraceInPerfettoUi("trc_1", "Blocked")).rejects.toThrow(/Popup blocked/);
   });
 });
 
@@ -797,8 +833,293 @@ describe("Targeted UI Coverage Additions (90%+ Gate)", () => {
     const { unmount: unmountApp } = render(<App />);
     await waitFor(() => expect(screen.getByText(/Unable to reach Python profiling daemon/)).toBeInTheDocument());
     FakeWebSocket.instances[FakeWebSocket.instances.length - 1]?.onmessage?.({
-      data: JSON.stringify({ type: "run_completed", timestamp: "2026-12-06T12:01:00Z" }),
+      data: JSON.stringify({ type: "run_completed", seq: 42, timestamp: "2026-12-06T12:01:00Z" }),
     });
+    unmountApp();
+  });
+});
+
+describe("Code Review Regression Suite (UI)", () => {
+  it("ErrorBoundary catches child render errors and recovers on Try Again", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let shouldThrow = true;
+    function FlakyChild() {
+      if (shouldThrow) throw new Error("Simulated render crash");
+      return <div>Recovered cleanly</div>;
+    }
+    render(
+      <ErrorBoundary>
+        <FlakyChild />
+      </ErrorBoundary>
+    );
+    expect(screen.getByText(/Something went wrong/)).toBeInTheDocument();
+    expect(screen.getByText(/Simulated render crash/)).toBeInTheDocument();
+    shouldThrow = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+    expect(screen.getByText("Recovered cleanly")).toBeInTheDocument();
+    spy.mockRestore();
+  });
+
+  it("LiveMonitorView handles missing timestamp, null metrics, paused cancel, and control errors", async () => {
+    vi.spyOn(profilerApi, "controlExperiment").mockRejectedValueOnce(new Error("500 Control Err"));
+    render(
+      <LiveMonitorView
+        experiments={[{ ...mockExperiments[0], status: "paused" }]}
+        runs={mockRuns}
+        events={[
+          { type: "fleet_updated", count: 3 },
+          { type: "item_completed", seq: 7, timestamp: "2026-12-06T12:00:00Z", tps: null, ttft_ms: null, status: "oom_killed" },
+        ]}
+        onInspectRun={vi.fn()}
+        onRefresh={vi.fn()}
+      />
+    );
+    // fleet_updated without timestamp must not crash
+    expect(screen.getByText(/\[fleet_updated\]/)).toBeInTheDocument();
+    // null tps / ttft must not render "0.0 tok/s"
+    expect(screen.queryByText(/0\.0 tok\/s/)).not.toBeInTheDocument();
+    // Cancel All is available while paused, and errors surface cleanly
+    fireEvent.click(screen.getByRole("button", { name: "Cancel All" }));
+    await waitFor(() => expect(screen.getByText(/500 Control Err/)).toBeInTheDocument());
+  });
+
+  it("MultiTrackChart handles real Android trace without mock offset, rolling_tps, and 1-point series", () => {
+    const onOpen = vi.fn();
+    const realItem: ItemExecution = {
+      ...mockItem,
+      rolling_tps: [{ t_ms: 800, tps: 31.2 }],
+      health_samples: [mockItem.health_samples[0]],
+      trace: {
+        ...mockItem.trace!,
+        id: "trc_real",
+        extracted_sql_metrics: { processor: "trace_processor_shell" },
+      },
+    };
+    const { container } = render(<MultiTrackChart item={realItem} onOpenPerfetto={onOpen} />);
+    expect(container.querySelectorAll("circle").length).toBeGreaterThan(0);
+    expect(screen.getByText(/Rolling Decode Throughput/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "prefill" }));
+    // Real trace without trace_start_sec opens without bogus 1s mock offset
+    expect(onOpen).toHaveBeenCalledWith("trc_real");
+  });
+
+  it("CompareView guards zero Pareto axes and displays candidate means when baseline is missing", async () => {
+    vi.spyOn(profilerApi, "compare").mockResolvedValueOnce({
+      ...mockCompare,
+      metric_table: {
+        tokens_per_second: {
+          run_app: null,
+          run_nat: mockRuns[1].summary_stats.tokens_per_second,
+        },
+      },
+      deltas_vs_baseline: {
+        run_nat: [
+          {
+            metric: "tokens_per_second",
+            baseline_mean: null,
+            candidate_mean: 35.1,
+            delta_pct: null,
+            ratio: null,
+            p_value: 0.42,
+            significant: false,
+            verdict: "neutral",
+          },
+        ],
+      },
+      pareto_points: [
+        { ...mockCompare.pareto_points[0], tokens_per_second: 0, peak_rss_mb: 0 },
+      ],
+    });
+    const { container } = render(<CompareView runs={mockRuns} />);
+    await waitFor(() => expect(screen.getByText("35.10")).toBeInTheDocument());
+    expect(screen.getByText(/\(ns\)/)).toBeInTheDocument();
+    const circle = container.querySelector("circle");
+    expect(circle?.getAttribute("cx")).not.toBe("NaN");
+    expect(circle?.getAttribute("cy")).not.toBe("NaN");
+  });
+
+  it("ReportView surfaces load errors, score-only evaluations, failed status, and blob export", async () => {
+    vi.spyOn(profilerApi, "runDetail").mockRejectedValueOnce(new Error("500 DB Locked"));
+    const { rerender } = render(
+      <ReportView runs={mockRuns} selectedRunId="run_app" onSelectRun={vi.fn()} />
+    );
+    await waitFor(() => expect(screen.getByText(/500 DB Locked/)).toBeInTheDocument());
+
+    const oomRun: RunRecord = {
+      ...mockRuns[0],
+      id: "run_oom",
+      status: "failed",
+      items: [
+        {
+          ...mockItem,
+          id: "itm_oom",
+          status: "oom_killed",
+          metrics: { ...mockItem.metrics, tokens_per_second: null, ttft_ms: null, kv_hit_pct: null },
+          evaluations: [
+            { evaluator_type: "scorer", metric_name: "semantic_sim", passed: null, score: 0.87, detail: "" },
+          ],
+        },
+      ],
+    };
+    vi.spyOn(profilerApi, "runDetail").mockResolvedValueOnce(oomRun);
+    rerender(<ReportView runs={[oomRun]} selectedRunId="run_oom" onSelectRun={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText(/semantic_sim: 0\.87/)).toBeInTheDocument());
+    expect(screen.queryByText(/oom_killed tok\/s/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/undefined%/)).not.toBeInTheDocument();
+  });
+
+  it("CatalogView rejects traversal dataset IDs and MatrixBuilderView escapes YAML + decimal temps", async () => {
+    const uploadSpy = vi.spyOn(profilerApi, "uploadDataset");
+    render(
+      <CatalogView models={mockModels} datasets={mockDatasets} health={mockHealth} onRefresh={vi.fn()} />
+    );
+    fireEvent.change(screen.getByLabelText("Dataset ID"), { target: { value: "../escape" } });
+    fireEvent.submit(screen.getByLabelText("Dataset ID").closest("form")!);
+    expect(screen.getByText(/Dataset ID must start with/)).toBeInTheDocument();
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    const validateSpy = vi.spyOn(profilerApi, "validateExperiment");
+    render(
+      <MatrixBuilderView
+        devices={mockDevices}
+        models={mockModels}
+        datasets={mockDatasets}
+        onLaunched={vi.fn()}
+      />
+    );
+    fireEvent.change(screen.getByLabelText("Experiment Name"), {
+      target: { value: 'quoted "exp" \\ name' },
+    });
+    fireEvent.change(screen.getByLabelText(/Cooldown Target/), { target: { value: "34.5" } });
+    fireEvent.change(screen.getByLabelText("Harness mode for app_llama_vulkan_q8kv"), {
+      target: { value: "native_cli" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Run Preflight Checks" }));
+    await waitFor(() => expect(validateSpy).toHaveBeenCalled());
+    const generatedYaml = validateSpy.mock.calls[0][0];
+    expect(generatedYaml).toContain("target_battery_temp_c: 34.5");
+    expect(generatedYaml).not.toContain("34.5.0");
+    expect(generatedYaml).toContain('runner: "llama-cli"');
+    expect(generatedYaml).toContain('name: "quoted \\"exp\\" \\\\ name"');
+  });
+
+  it("SortableTable puts null/NaN last and supports Enter key, and DeviceInspectorDrawer shows errors", async () => {
+    const onRow = vi.fn();
+    render(
+      <SortableTable
+        caption="Nullable Metrics"
+        rows={[
+          { name: "Missing", val: null as number | null },
+          { name: "Fast", val: 10 },
+          { name: "Slow", val: 50 },
+        ]}
+        rowKey={(r) => r.name}
+        onRowClick={onRow}
+        columns={[
+          { key: "name", label: "Name", sortValue: (r) => r.name, render: (r) => r.name },
+          { key: "val", label: "Latency", numeric: true, sortValue: (r) => r.val, render: (r) => r.val ?? "—" },
+        ]}
+      />
+    );
+    const btn = screen.getByRole("button", { name: /Latency/i });
+    fireEvent.click(btn); // ascending: Fast (10), Slow (50), Missing (last)
+    let rows = screen.getAllByRole("row").slice(1);
+    expect(rows[0]).toHaveTextContent("Fast");
+    expect(rows[2]).toHaveTextContent("Missing");
+    fireEvent.click(btn); // descending: Slow (50), Fast (10), Missing (still last)
+    rows = screen.getAllByRole("row").slice(1);
+    expect(rows[0]).toHaveTextContent("Slow");
+    expect(rows[2]).toHaveTextContent("Missing");
+    fireEvent.keyDown(rows[0], { key: "Enter" });
+    expect(onRow).toHaveBeenCalledWith({ name: "Slow", val: 50 });
+
+    vi.spyOn(profilerApi, "deviceSoftware").mockRejectedValueOnce(new Error("ADB offline"));
+    render(<DeviceInspectorDrawer device={mockDevices[0]} onClose={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText(/ADB offline/)).toBeInTheDocument());
+  });
+
+  it("covers downloadRunExport, WS reconnect with since_seq, Perfetto closed-tab, ReportView exports, Fleet errors, and App recovery", async () => {
+    const createUrl = vi.fn(() => "blob:mock-url");
+    const revokeUrl = vi.fn();
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: createUrl, revokeObjectURL: revokeUrl }));
+
+    // Blob export success + ReportView Export buttons
+    await downloadRunExport("run_app", "csv");
+    expect(createUrl).toHaveBeenCalled();
+
+    const { unmount: unmountRep } = render(
+      <ReportView runs={mockRuns} selectedRunId="run_app" onSelectRun={vi.fn()} />
+    );
+    await waitFor(() => expect(screen.getByText(/Provenance Snapshot/)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Export MD" }));
+    await waitFor(() => expect(screen.getByText(/Exported run_app \(markdown\)/)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Export CSV" }));
+    await waitFor(() => expect(screen.getByText(/Exported run_app \(csv\)/)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Export .mllmrun.zip" }));
+    await waitFor(() => expect(screen.getByText(/Exported run_app \(bundle\)/)).toBeInTheDocument());
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({
+      ok: false,
+      status: 500,
+      statusText: "Internal Server Error",
+      text: async () => "disk full",
+    } as Response);
+    fireEvent.click(screen.getByRole("button", { name: "Export MD" }));
+    await waitFor(() => expect(screen.getByText(/Export failed \(500\)/)).toBeInTheDocument());
+    unmountRep();
+
+    // WS onopen + since_seq reconnect
+    vi.useFakeTimers();
+    const onOpen = vi.fn();
+    const evs: unknown[] = [];
+    const unsub = subscribeEvents((e) => evs.push(e), { onOpen });
+    const ws1 = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+    ws1.onopen?.();
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    ws1.onmessage?.({ data: JSON.stringify({ type: "run_started", seq: 5, timestamp: "2026-12-06T12:00:00Z" }) });
+    ws1.onmessage?.({ data: JSON.stringify({ type: "pong" }) });
+    vi.advanceTimersByTime(20_000);
+    expect(ws1.send).toHaveBeenCalledWith("ping");
+    ws1.onclose?.();
+    vi.advanceTimersByTime(1000);
+    const ws2 = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+    expect(ws2.url).toContain("since_seq=5");
+    unsub();
+    vi.useRealTimers();
+
+    // Perfetto closed-tab error path
+    vi.stubGlobal(
+      "open",
+      vi.fn(() => ({ closed: true, postMessage: vi.fn() }))
+    );
+    await expect(openTraceInPerfettoUi("trc_1", "Closed")).rejects.toThrow(/closed before/);
+
+    // FleetView error paths (mock toggle fail, wireless ok=false, tcpip fail)
+    vi.spyOn(profilerApi, "toggleMock").mockRejectedValueOnce(new Error("Mock toggle failed"));
+    vi.spyOn(profilerApi, "wirelessAdb")
+      .mockResolvedValueOnce({ ok: false, message: "Connection refused" })
+      .mockRejectedValueOnce(new Error("ADB timeout"));
+    const { unmount: unmountFleet } = render(
+      <FleetView devices={mockDevices} health={mockHealth} onRefresh={vi.fn()} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Mock 3-Phone Lab/i }));
+    await waitFor(() => expect(screen.getByText(/Mock toggle failed/)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "+ Wireless ADB" }));
+    fireEvent.change(screen.getByLabelText("Device IP : Port"), { target: { value: "10.0.0.9:5555" } });
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    await waitFor(() => expect(screen.getByText(/Connection refused/)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /Switch to Wi-Fi ADB/i }));
+    await waitFor(() => expect(screen.getByText(/ADB timeout/)).toBeInTheDocument());
+    unmountFleet();
+
+    // App WS onopen recovery from daemon error + onInspectRun navigation
+    vi.spyOn(profilerApi, "health").mockRejectedValueOnce(new Error("Booting"));
+    const { unmount: unmountApp } = render(<App />);
+    await waitFor(() => expect(screen.getByText(/Unable to reach Python profiling daemon/)).toBeInTheDocument());
+    FakeWebSocket.instances[FakeWebSocket.instances.length - 1]?.onopen?.();
+    await waitFor(() => expect(screen.queryByText(/Unable to reach Python profiling daemon/)).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /Live Monitor/i }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Report" })[0]);
+    await waitFor(() => expect(screen.getByText(/Run Report & Perfetto Trace Explorer/)).toBeInTheDocument());
     unmountApp();
   });
 });

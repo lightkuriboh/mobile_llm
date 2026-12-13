@@ -17,21 +17,33 @@ export function DeviceInspectorDrawer({ device, onClose }: DeviceInspectorDrawer
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const [sw, setSw] = useState<SoftwareSnapshot | null>(null);
+  const [swErr, setSwErr] = useState<string | null>(null);
+  const serial = device?.serial ?? null;
 
   useEffect(() => {
     const el = dialogRef.current;
     if (!el) return;
-    if (device) {
+    if (serial) {
       if (!el.open) el.showModal();
+      const controller = new AbortController();
       setSw(null);
+      setSwErr(null);
       profilerApi
-        .deviceSoftware(device.serial)
-        .then(setSw)
-        .catch(() => setSw(null));
+        .deviceSoftware(serial, "app", controller.signal)
+        .then((res) => {
+          if (!controller.signal.aborted) setSw(res);
+        })
+        .catch((err) => {
+          if (!controller.signal.aborted) {
+            setSw(null);
+            setSwErr(`Failed to probe software fingerprint: ${String(err)}`);
+          }
+        });
+      return () => controller.abort();
     } else if (el.open) {
       el.close();
     }
-  }, [device]);
+  }, [serial]);
 
   // Light-dismiss pointer fallback when browser lacks `closedby="any"`
   useEffect(() => {
@@ -182,6 +194,10 @@ export function DeviceInspectorDrawer({ device, onClose }: DeviceInspectorDrawer
                     </div>
                   </>
                 )}
+              </div>
+            ) : swErr ? (
+              <div className="alert err" style={{ marginBottom: 0 }}>
+                {swErr}
               </div>
             ) : (
               <div style={{ color: "var(--text-muted)" }}>Probing software fingerprint…</div>

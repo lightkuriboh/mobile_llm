@@ -11,14 +11,22 @@ import type {
   SoftwareSnapshot,
 } from "../types/profiler";
 
-const DAEMON_BASE =
+const RAW_DAEMON_BASE =
   (import.meta.env.VITE_DAEMON_URL as string | undefined) ||
   (window.location.port === "5173" ? "" : "http://127.0.0.1:8765");
 
+const DAEMON_BASE = RAW_DAEMON_BASE.replace(/\/+$/, "");
+
+export const DAEMON_DISPLAY_URL = DAEMON_BASE || window.location.origin;
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body !== undefined && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
   const res = await fetch(`${DAEMON_BASE}${path}`, {
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
     ...init,
+    headers,
   });
   if (!res.ok) {
     const detail = await res.text();
@@ -28,8 +36,8 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const profilerApi = {
-  health: () => apiFetch<DaemonHealth>("/api/health"),
-  devices: () => apiFetch<DeviceSnapshot[]>("/api/devices"),
+  health: (signal?: AbortSignal) => apiFetch<DaemonHealth>("/api/health", { signal }),
+  devices: (signal?: AbortSignal) => apiFetch<DeviceSnapshot[]>("/api/devices", { signal }),
   toggleMock: (enabled: boolean) =>
     apiFetch<{ mock_fleet_enabled: boolean; devices: DeviceSnapshot[] }>("/api/devices/mock", {
       method: "POST",
@@ -40,14 +48,15 @@ export const profilerApi = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  deviceSoftware: (serial: string, harnessMode = "app") =>
+  deviceSoftware: (serial: string, harnessMode = "app", signal?: AbortSignal) =>
     apiFetch<SoftwareSnapshot>(
-      `/api/devices/${encodeURIComponent(serial)}/software?harness_mode=${harnessMode}`
+      `/api/devices/${encodeURIComponent(serial)}/software?harness_mode=${encodeURIComponent(harnessMode)}`,
+      { signal }
     ),
-  models: () => apiFetch<ModelArtifact[]>("/api/models"),
-  registerModel: (model: Partial<ModelArtifact>) =>
+  models: (signal?: AbortSignal) => apiFetch<ModelArtifact[]>("/api/models", { signal }),
+  registerModel: (model: Partial<ModelArtifact> & { id: string; label: string }) =>
     apiFetch<ModelArtifact>("/api/models", { method: "POST", body: JSON.stringify(model) }),
-  datasets: () => apiFetch<DatasetRecord[]>("/api/datasets"),
+  datasets: (signal?: AbortSignal) => apiFetch<DatasetRecord[]>("/api/datasets", { signal }),
   uploadDataset: (payload: {
     id: string;
     name: string;
@@ -71,46 +80,134 @@ export const profilerApi = {
       method: "POST",
       body: JSON.stringify({ action, device_serial: deviceSerial }),
     }),
-  experiments: () => apiFetch<ExperimentRecord[]>("/api/experiments"),
-  runs: (experimentId?: string) =>
+  experiments: (signal?: AbortSignal) =>
+    apiFetch<ExperimentRecord[]>("/api/experiments", { signal }),
+  runs: (experimentId?: string, signal?: AbortSignal) =>
     apiFetch<RunRecord[]>(
-      experimentId ? `/api/runs?experiment_id=${encodeURIComponent(experimentId)}` : "/api/runs"
+      experimentId ? `/api/runs?experiment_id=${encodeURIComponent(experimentId)}` : "/api/runs",
+      { signal }
     ),
-  runDetail: (runId: string) => apiFetch<RunRecord>(`/api/runs/${encodeURIComponent(runId)}`),
-  compare: (runIds: string[]) =>
+  runDetail: (runId: string, signal?: AbortSignal) =>
+    apiFetch<RunRecord>(`/api/runs/${encodeURIComponent(runId)}`, { signal }),
+  compare: (runIds: string[], signal?: AbortSignal) =>
     apiFetch<ComparisonReport>("/api/compare", {
       method: "POST",
       body: JSON.stringify({ run_ids: runIds }),
+      signal,
     }),
-  recentEvents: () => apiFetch<LiveEvent[]>("/api/events/recent"),
+  recentEvents: (signal?: AbortSignal) =>
+    apiFetch<LiveEvent[]>("/api/events/recent", { signal }),
   exportUrl: (runId: string, format: "markdown" | "json" | "jsonl" | "csv" | "bundle") =>
-    `${DAEMON_BASE}/api/runs/${encodeURIComponent(runId)}/export?format=${format}`,
+    `${DAEMON_BASE}/api/runs/${encodeURIComponent(runId)}/export?format=${encodeURIComponent(format)}`,
   traceRawUrl: (traceId: string) => `${DAEMON_BASE}/api/traces/${encodeURIComponent(traceId)}/raw`,
 };
 
-export function subscribeEvents(onEvent: (ev: LiveEvent) => void): () => void {
+const EXPORT_EXTENSIONS: Record<"markdown" | "json" | "jsonl" | "csv" | "bundle", string> = {
+  markdown: "md",
+  json: "json",
+  jsonl: "jsonl",
+  csv: "csv",
+  bundle: "mllmrun.zip",
+};
+
+/**
+ * Download an exported report or bundle via fetch -> Blob -> ObjectURL so
+ * cross-origin downloads work reliably inside Tauri WebViews as well as browsers.
+ */
+export async function downloadRunExport(
+  runId: string,
+  format: "markdown" | "json" | "jsonl" | "csv" | "bundle"
+): Promise<void> {
+  const res = await fetch(profilerApi.exportUrl(runId, format));
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Export failed (${res.status}): ${detail}`);
+  }
+  const blob = await res.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objUrl;
+  a.download = `${runId}.${EXPORT_EXTENSIONS[format]}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+}
+
+export interface SubscribeEventsOptions {
+  onOpen?: () => void;
+}
+
+export function subscribeEvents(
+  onEvent: (ev: LiveEvent) => void,
+  options?: SubscribeEventsOptions
+): () => void {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const wsUrl =
-    DAEMON_BASE.startsWith("http")
-      ? `${DAEMON_BASE.replace(/^http/, "ws")}/ws/events`
-      : `${proto}//${window.location.host}/ws/events`;
+  const baseWsUrl = DAEMON_BASE.startsWith("http")
+    ? `${DAEMON_BASE.replace(/^http/, "ws")}/ws/events`
+    : `${proto}//${window.location.host}/ws/events`;
   let ws: WebSocket | null = null;
   let closed = false;
-  let timer: number | undefined;
+  let reconnectTimer: number | undefined;
+  let keepaliveTimer: number | undefined;
+  let backoffMs = 1000;
+  let lastSeq = 0;
+
+  const clearKeepalive = () => {
+    if (keepaliveTimer !== undefined) {
+      window.clearInterval(keepaliveTimer);
+      keepaliveTimer = undefined;
+    }
+  };
 
   const connect = () => {
     if (closed) return;
-    ws = new WebSocket(wsUrl);
+    const url = lastSeq > 0 ? `${baseWsUrl}?since_seq=${lastSeq}` : baseWsUrl;
+    ws = new WebSocket(url);
+    ws.onopen = () => {
+      backoffMs = 1000;
+      clearKeepalive();
+      keepaliveTimer = window.setInterval(() => {
+        if (ws && ws.readyState === 1) {
+          try {
+            ws.send("ping");
+          } catch {
+            // Socket closing
+          }
+        }
+      }, 20_000);
+      options?.onOpen?.();
+    };
     ws.onmessage = (msg) => {
       try {
-        onEvent(JSON.parse(msg.data as string) as LiveEvent);
+        const parsed = JSON.parse(msg.data as string) as LiveEvent;
+        if (!parsed || typeof parsed !== "object") return;
+        if (parsed.type === "ping") {
+          if (ws && ws.readyState === 1) {
+            try {
+              ws.send("pong");
+            } catch {
+              // Ignore send error on closing socket
+            }
+          }
+          return;
+        }
+        if (parsed.type === "pong") return;
+        if (typeof parsed.seq === "number" && Number.isFinite(parsed.seq)) {
+          if (parsed.seq <= lastSeq) return;
+          lastSeq = parsed.seq;
+        }
+        onEvent(parsed);
       } catch {
         // Ignore malformed event frames.
       }
     };
     ws.onclose = () => {
+      clearKeepalive();
       if (!closed) {
-        timer = window.setTimeout(connect, 2000);
+        const delay = backoffMs;
+        backoffMs = Math.min(15_000, backoffMs * 2);
+        reconnectTimer = window.setTimeout(connect, delay);
       }
     };
   };
@@ -118,7 +215,8 @@ export function subscribeEvents(onEvent: (ev: LiveEvent) => void): () => void {
 
   return () => {
     closed = true;
-    if (timer) window.clearTimeout(timer);
+    clearKeepalive();
+    if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
     ws?.close();
   };
 }
@@ -141,30 +239,39 @@ export async function openTraceInPerfettoUi(
   const buffer = await res.arrayBuffer();
   const origin = "https://ui.perfetto.dev";
   const params = new URLSearchParams();
-  if (visStartSec !== undefined && visEndSec !== undefined) {
+  if (
+    visStartSec !== undefined &&
+    visEndSec !== undefined &&
+    Number.isFinite(visStartSec) &&
+    Number.isFinite(visEndSec)
+  ) {
     params.set("visStart", String(visStartSec));
     params.set("visEnd", String(visEndSec));
   }
   const url = params.toString() ? `${origin}/#!/?${params.toString()}` : origin;
   const win = window.open(url, "_blank");
   if (!win) {
-    return "Popup blocked by browser. Allow popups or download the trace file directly.";
+    throw new Error(
+      "Popup blocked by browser. Allow popups or download the trace bundle directly."
+    );
   }
 
-  return await new Promise<string>((resolve) => {
+  return await new Promise<string>((resolve, reject) => {
     let settled = false;
-    const pingTimer = window.setInterval(() => {
-      try {
-        win.postMessage("PING", origin);
-      } catch {
-        // Window still initializing
-      }
-    }, 100);
+    let pingTimer: number | undefined;
+    let timeoutTimer: number | undefined;
+
+    const cleanup = () => {
+      if (pingTimer !== undefined) window.clearInterval(pingTimer);
+      if (timeoutTimer !== undefined) window.clearTimeout(timeoutTimer);
+      window.removeEventListener("message", onMessage);
+    };
 
     const onMessage = (evt: MessageEvent) => {
+      if (evt.origin !== origin) return;
+      if (evt.source && evt.source !== win) return;
       if (evt.data !== "PONG") return;
-      window.clearInterval(pingTimer);
-      window.removeEventListener("message", onMessage);
+      cleanup();
       win.postMessage(
         {
           perfetto: {
@@ -180,15 +287,35 @@ export async function openTraceInPerfettoUi(
         resolve("Opened local trace in Perfetto UI.");
       }
     };
+
     window.addEventListener("message", onMessage);
 
-    window.setTimeout(() => {
+    pingTimer = window.setInterval(() => {
+      if (win.closed) {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(new Error("Perfetto UI tab was closed before trace transfer completed."));
+        }
+        return;
+      }
+      try {
+        win.postMessage("PING", origin);
+      } catch {
+        // Window still initializing
+      }
+    }, 100);
+
+    timeoutTimer = window.setTimeout(() => {
       if (!settled) {
         settled = true;
-        window.clearInterval(pingTimer);
-        window.removeEventListener("message", onMessage);
-        resolve("Launched Perfetto UI window (trace ready).");
+        cleanup();
+        reject(
+          new Error(
+            "Timed out waiting for Perfetto UI handshake (15s). Check network connectivity to ui.perfetto.dev or export the bundle locally."
+          )
+        );
       }
-    }, 6000);
+    }, 15_000);
   });
 }

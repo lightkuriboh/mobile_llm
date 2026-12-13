@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { profilerApi } from "../api/client";
-import { SortableTable } from "../components/SortableTable";
+import { SortableTable, type SortableColumn } from "../components/SortableTable";
 import type { DaemonHealth, DatasetRecord, ModelArtifact } from "../types/profiler";
+
+const SAFE_DATASET_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 interface CatalogViewProps {
   models: ModelArtifact[];
@@ -24,9 +26,16 @@ export function CatalogView({ models, datasets, health, onRefresh }: CatalogView
     e.preventDefault();
     setStatusMsg(null);
     setErrMsg(null);
+    const cleanId = dsId.trim();
+    if (!SAFE_DATASET_ID_RE.test(cleanId)) {
+      setErrMsg(
+        "Dataset ID must start with a letter or digit and use only letters, digits, '.', '_', or '-' (max 64 chars)."
+      );
+      return;
+    }
     try {
       const rec = await profilerApi.uploadDataset({
-        id: dsId.trim(),
+        id: cleanId,
         name: dsName.trim(),
         jsonl_content: jsonl,
         validators: ["valid_json_when_requested", "json_schema"],
@@ -37,6 +46,62 @@ export function CatalogView({ models, datasets, health, onRefresh }: CatalogView
       setErrMsg(String(err));
     }
   };
+
+  const modelColumns = useMemo<SortableColumn<ModelArtifact>[]>(
+    () => [
+      {
+        key: "label",
+        label: "Model",
+        sortValue: (m) => m.label,
+        render: (m) => (
+          <div>
+            <strong>{m.label}</strong>
+            <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {m.id} · SHA {m.sha256 ? m.sha256.slice(0, 12) : "custom"}
+            </div>
+          </div>
+        ),
+      },
+      {
+        key: "engine",
+        label: "Engine / Format",
+        sortValue: (m) => m.engine,
+        render: (m) => (
+          <span className="badge mono">
+            {m.engine} ({m.format})
+          </span>
+        ),
+      },
+      {
+        key: "quant",
+        label: "Quant",
+        sortValue: (m) => m.quant,
+        render: (m) => <span className="mono">{m.quant || "—"}</span>,
+      },
+      {
+        key: "bytes",
+        label: "Size (GiB)",
+        numeric: true,
+        sortValue: (m) => m.bytes,
+        render: (m) => (m.bytes / 1024 ** 3).toFixed(2),
+      },
+      {
+        key: "caps",
+        label: "Capabilities",
+        sortable: false,
+        render: (m) => (
+          <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+            {m.supports_gpu && <span className="badge">GPU</span>}
+            {m.supports_npu && <span className="badge purple">NPU</span>}
+            {m.supports_mtp && <span className="badge accent">MTP</span>}
+            {m.supports_lora && <span className="badge">LoRA</span>}
+            {m.embedded_vision && <span className="badge ok">Vision</span>}
+          </div>
+        ),
+      },
+    ],
+    []
+  );
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -56,58 +121,7 @@ export function CatalogView({ models, datasets, health, onRefresh }: CatalogView
           rows={models}
           rowKey={(m) => m.id}
           initialSortKey="bytes"
-          columns={[
-            {
-              key: "label",
-              label: "Model",
-              sortValue: (m) => m.label,
-              render: (m) => (
-                <div>
-                  <strong>{m.label}</strong>
-                  <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                    {m.id} · SHA {m.sha256 ? m.sha256.slice(0, 12) : "custom"}
-                  </div>
-                </div>
-              ),
-            },
-            {
-              key: "engine",
-              label: "Engine / Format",
-              sortValue: (m) => m.engine,
-              render: (m) => (
-                <span className="badge mono">
-                  {m.engine} ({m.format})
-                </span>
-              ),
-            },
-            {
-              key: "quant",
-              label: "Quant",
-              sortValue: (m) => m.quant,
-              render: (m) => <span className="mono">{m.quant || "—"}</span>,
-            },
-            {
-              key: "bytes",
-              label: "Size (GiB)",
-              numeric: true,
-              sortValue: (m) => m.bytes,
-              render: (m) => (m.bytes / 1024 ** 3).toFixed(2),
-            },
-            {
-              key: "caps",
-              label: "Capabilities",
-              sortable: false,
-              render: (m) => (
-                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                  {m.supports_gpu && <span className="badge">GPU</span>}
-                  {m.supports_npu && <span className="badge purple">NPU</span>}
-                  {m.supports_mtp && <span className="badge accent">MTP</span>}
-                  {m.supports_lora && <span className="badge">LoRA</span>}
-                  {m.embedded_vision && <span className="badge ok">Vision</span>}
-                </div>
-              ),
-            },
-          ]}
+          columns={modelColumns}
         />
       </div>
 
@@ -153,6 +167,8 @@ export function CatalogView({ models, datasets, health, onRefresh }: CatalogView
                   className="input mono"
                   value={dsId}
                   onChange={(e) => setDsId(e.target.value)}
+                  pattern="^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                  title="Alphanumeric start, followed by letters, digits, '.', '_', or '-' (max 64 chars)"
                   required
                 />
               </div>

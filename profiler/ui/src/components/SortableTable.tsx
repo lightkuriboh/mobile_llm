@@ -5,7 +5,7 @@ export interface SortableColumn<T> {
   label: string;
   numeric?: boolean;
   sortable?: boolean;
-  sortValue?: (row: T) => number | string;
+  sortValue?: (row: T) => number | string | null | undefined;
   render: (row: T) => React.ReactNode;
 }
 
@@ -48,9 +48,16 @@ export function SortableTable<T>({
     if (!col || !col.sortValue) return rows;
     const factor = sortDir === "ascending" ? 1 : -1;
     const extract = col.sortValue;
+    const isMissing = (v: number | string | null | undefined) =>
+      v === null || v === undefined || (typeof v === "number" && Number.isNaN(v));
     return [...rows].sort((a, b) => {
       const va = extract(a);
       const vb = extract(b);
+      const aMiss = isMissing(va);
+      const bMiss = isMissing(vb);
+      if (aMiss && bMiss) return 0;
+      if (aMiss) return 1;
+      if (bMiss) return -1;
       if (typeof va === "number" && typeof vb === "number") {
         return factor * (va - vb);
       }
@@ -108,6 +115,18 @@ export function SortableTable<T>({
               <tr
                 key={rowKey(row, idx)}
                 onClick={onRowClick ? () => onRowClick(row) : undefined}
+                onKeyDown={
+                  onRowClick
+                    ? (e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onRowClick(row);
+                        }
+                      }
+                    : undefined
+                }
+                tabIndex={onRowClick ? 0 : undefined}
                 style={onRowClick ? { cursor: "pointer" } : undefined}
               >
                 {columns.map((col) => (

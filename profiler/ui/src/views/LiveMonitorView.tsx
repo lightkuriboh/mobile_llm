@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { profilerApi } from "../api/client";
 import type { ExperimentRecord, LiveEvent, RunRecord } from "../types/profiler";
 
@@ -16,6 +17,9 @@ export function LiveMonitorView({
   onInspectRun,
   onRefresh,
 }: LiveMonitorViewProps) {
+  const [controlErr, setControlErr] = useState<string | null>(null);
+  const [controlBusy, setControlBusy] = useState(false);
+
   const latestExp = experiments[0];
   const expRuns = latestExp
     ? runs.filter((r) => r.experiment_id === latestExp.id)
@@ -28,9 +32,17 @@ export function LiveMonitorView({
   }
 
   const handleControl = async (action: string, deviceSerial?: string) => {
-    if (!latestExp) return;
-    await profilerApi.controlExperiment(latestExp.id, action, deviceSerial);
-    onRefresh();
+    if (!latestExp || controlBusy) return;
+    setControlErr(null);
+    setControlBusy(true);
+    try {
+      await profilerApi.controlExperiment(latestExp.id, action, deviceSerial);
+      onRefresh();
+    } catch (err) {
+      setControlErr(`Failed to ${action} experiment: ${String(err)}`);
+    } finally {
+      setControlBusy(false);
+    }
   };
 
   return (
@@ -45,30 +57,47 @@ export function LiveMonitorView({
         </div>
         {latestExp && (
           <div className="actions-row">
-            <span className={`badge ${latestExp.status === "running" ? "accent" : latestExp.status === "complete" ? "ok" : "warn"}`}>
+            <span
+              className={`badge ${
+                latestExp.status === "running"
+                  ? "accent"
+                  : latestExp.status === "complete"
+                    ? "ok"
+                    : latestExp.status === "failed"
+                      ? "err"
+                      : "warn"
+              }`}
+            >
               {latestExp.name} · {latestExp.status.toUpperCase()}
             </span>
             {latestExp.status === "running" && (
-              <>
-                <button type="button" className="btn sm" onClick={() => handleControl("pause")}>
-                  Pause All
-                </button>
-                <button
-                  type="button"
-                  className="btn sm danger"
-                  onClick={() => handleControl("cancel")}
-                >
-                  Cancel All
-                </button>
-              </>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={controlBusy}
+                onClick={() => handleControl("pause")}
+              >
+                Pause All
+              </button>
             )}
             {latestExp.status === "paused" && (
               <button
                 type="button"
                 className="btn sm primary"
+                disabled={controlBusy}
                 onClick={() => handleControl("resume")}
               >
                 Resume
+              </button>
+            )}
+            {(latestExp.status === "running" || latestExp.status === "paused") && (
+              <button
+                type="button"
+                className="btn sm danger"
+                disabled={controlBusy}
+                onClick={() => handleControl("cancel")}
+              >
+                Cancel All
               </button>
             )}
             <button type="button" className="btn sm" onClick={onRefresh}>
@@ -77,6 +106,15 @@ export function LiveMonitorView({
           </div>
         )}
       </div>
+
+      {controlErr && (
+        <div className="alert err" style={{ display: "flex", justifyContent: "space-between" }}>
+          <span>{controlErr}</span>
+          <button type="button" className="btn sm" onClick={() => setControlErr(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {byDevice.size === 0 ? (
         <div className="card" style={{ textAlign: "center", padding: 32, color: "var(--text-muted)" }}>
@@ -140,8 +178,8 @@ export function LiveMonitorView({
                             {(r.actual_backend || r.config.backend).toUpperCase()})
                           </div>
                           <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            {tps !== undefined ? `${tps.toFixed(1)} tok/s` : "pending"} ·{" "}
-                            {ttft !== undefined ? `TTFT ${ttft.toFixed(0)} ms` : r.dataset_name}
+                            {typeof tps === "number" ? `${tps.toFixed(1)} tok/s` : "pending"} ·{" "}
+                            {typeof ttft === "number" ? `TTFT ${ttft.toFixed(0)} ms` : r.dataset_name}
                           </div>
                         </div>
                         <div className="actions-row">
@@ -184,17 +222,37 @@ export function LiveMonitorView({
           {events.length === 0 ? (
             <span style={{ color: "var(--text-muted)" }}>Waiting for live orchestrator events…</span>
           ) : (
-            [...events].reverse().slice(0, 40).map((ev, idx) => (
-              <div key={idx}>
-                <span style={{ color: "var(--text-muted)" }}>{ev.timestamp.slice(11, 19)}</span>{" "}
-                <strong style={{ color: "var(--accent)" }}>[{ev.type}]</strong>{" "}
-                {ev.device ? `${String(ev.device)} · ` : ""}
-                {ev.cell_label ? String(ev.cell_label) : ""}
-                {ev.tps !== undefined ? ` · ${Number(ev.tps).toFixed(1)} tok/s` : ""}
-                {ev.ttft_ms !== undefined ? ` · TTFT ${Number(ev.ttft_ms).toFixed(0)} ms` : ""}
-                {ev.status ? ` · ${String(ev.status)}` : ""}
-              </div>
-            ))
+            [...events].reverse().slice(0, 40).map((ev, idx) => {
+              const ts =
+                typeof ev.timestamp === "string" && ev.timestamp.length >= 19
+                  ? ev.timestamp.slice(11, 19)
+                  : "--:--:--";
+              const tpsVal =
+                typeof ev.tps === "number" && Number.isFinite(ev.tps)
+                  ? ev.tps
+                  : typeof ev.tps_mean === "number" && Number.isFinite(ev.tps_mean)
+                    ? ev.tps_mean
+                    : null;
+              const ttftVal =
+                typeof ev.ttft_ms === "number" && Number.isFinite(ev.ttft_ms)
+                  ? ev.ttft_ms
+                  : null;
+              const key =
+                typeof ev.seq === "number"
+                  ? `seq-${ev.seq}`
+                  : `${ev.timestamp ?? "na"}-${ev.type}-${String(ev.device ?? "")}-${idx}`;
+              return (
+                <div key={key}>
+                  <span style={{ color: "var(--text-muted)" }}>{ts}</span>{" "}
+                  <strong style={{ color: "var(--accent)" }}>[{ev.type}]</strong>{" "}
+                  {ev.device ? `${String(ev.device)} · ` : ""}
+                  {ev.cell_label ? String(ev.cell_label) : ""}
+                  {tpsVal !== null ? ` · ${tpsVal.toFixed(1)} tok/s` : ""}
+                  {ttftVal !== null ? ` · TTFT ${ttftVal.toFixed(0)} ms` : ""}
+                  {ev.status ? ` · ${String(ev.status)}` : ""}
+                </div>
+              );
+            })
           )}
         </div>
       </div>

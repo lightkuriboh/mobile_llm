@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
-import { openTraceInPerfettoUi, profilerApi } from "../api/client";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { downloadRunExport, openTraceInPerfettoUi, profilerApi } from "../api/client";
 import { MultiTrackChart } from "../components/MultiTrackChart";
-import { SortableTable } from "../components/SortableTable";
+import { SortableTable, type SortableColumn } from "../components/SortableTable";
 import type { ItemExecution, MetricSummary, RunRecord } from "../types/profiler";
 
 interface ReportViewProps {
@@ -10,44 +10,287 @@ interface ReportViewProps {
   onSelectRun: (runId: string) => void;
 }
 
+interface StatRow {
+  metric: string;
+  summary: MetricSummary;
+}
+
 export function ReportView({ runs, selectedRunId, onSelectRun }: ReportViewProps) {
   const [detail, setDetail] = useState<RunRecord | null>(null);
   const [selectedItemIdx, setSelectedItemIdx] = useState(0);
-  const [perfettoNotice, setPerfettoNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [exporting, setExporting] = useState<string | null>(null);
 
   const activeId = selectedRunId || runs[0]?.id || null;
 
   useEffect(() => {
     if (!activeId) {
       setDetail(null);
+      setLoadErr(null);
+      setLoading(false);
       return;
     }
+    const controller = new AbortController();
     setLoading(true);
+    setLoadErr(null);
     profilerApi
-      .runDetail(activeId)
+      .runDetail(activeId, controller.signal)
       .then((r) => {
+        if (controller.signal.aborted) return;
         setDetail(r);
         const firstMeasured = r.items.findIndex((it) => !it.is_warmup);
         setSelectedItemIdx(firstMeasured >= 0 ? firstMeasured : 0);
       })
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setDetail(null);
+        setLoadErr(`Failed to load run details for ${activeId}: ${String(err)}`);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
   }, [activeId]);
 
-  const handleOpenPerfetto = async (traceId: string, startSec?: number, endSec?: number) => {
-    setPerfettoNotice("Streaming local trace bytes to Perfetto UI (zero cloud upload)…");
-    try {
-      const msg = await openTraceInPerfettoUi(
-        traceId,
-        `${detail?.cell_label ?? "Mobile LLM Trace"} (${traceId})`,
-        startSec,
-        endSec
-      );
-      setPerfettoNotice(msg);
-    } catch (err) {
-      setPerfettoNotice(String(err));
-    }
-  };
+  const handleOpenPerfetto = useCallback(
+    async (traceId: string, startSec?: number, endSec?: number) => {
+      setNotice({
+        text: "Streaming local trace bytes to Perfetto UI (zero cloud upload)…",
+        isError: false,
+      });
+      try {
+        const msg = await openTraceInPerfettoUi(
+          traceId,
+          `${detail?.cell_label ?? "Mobile LLM Trace"} (${traceId})`,
+          startSec,
+          endSec
+        );
+        setNotice({ text: msg, isError: false });
+      } catch (err) {
+        setNotice({
+          text: err instanceof Error ? err.message : String(err),
+          isError: true,
+        });
+      }
+    },
+    [detail?.cell_label]
+  );
+
+  const handleExport = useCallback(
+    async (format: "markdown" | "csv" | "bundle") => {
+      if (!detail || exporting) return;
+      setExporting(format);
+      try {
+        await downloadRunExport(detail.id, format);
+        setNotice({ text: `Exported ${detail.id} (${format}).`, isError: false });
+      } catch (err) {
+        setNotice({
+          text: err instanceof Error ? err.message : String(err),
+          isError: true,
+        });
+      } finally {
+        setExporting(null);
+      }
+    },
+    [detail, exporting]
+  );
+
+  const statRows = useMemo<StatRow[]>(
+    () =>
+      detail
+        ? Object.entries(detail.summary_stats).map(([metric, summary]) => ({ metric, summary }))
+        : [],
+    [detail]
+  );
+
+  const statColumns = useMemo<SortableColumn<StatRow>[]>(
+    () => [
+      {
+        key: "metric",
+        label: "Metric",
+        sortValue: (r) => r.metric,
+        render: (r) => <span className="mono">{r.metric}</span>,
+      },
+      {
+        key: "count",
+        label: "N",
+        numeric: true,
+        sortValue: (r) => r.summary.count,
+        render: (r) => r.summary.count,
+      },
+      {
+        key: "mean",
+        label: "Mean",
+        numeric: true,
+        sortValue: (r) => r.summary.mean,
+        render: (r) => r.summary.mean.toFixed(2),
+      },
+      {
+        key: "std",
+        label: "Std",
+        numeric: true,
+        sortValue: (r) => r.summary.std,
+        render: (r) => r.summary.std.toFixed(2),
+      },
+      {
+        key: "cv",
+        label: "CV%",
+        numeric: true,
+        sortValue: (r) => r.summary.cv_pct,
+        render: (r) => `${r.summary.cv_pct.toFixed(1)}%`,
+      },
+      {
+        key: "p50",
+        label: "P50",
+        numeric: true,
+        sortValue: (r) => r.summary.p50,
+        render: (r) => r.summary.p50.toFixed(2),
+      },
+      {
+        key: "p90",
+        label: "P90",
+        numeric: true,
+        sortValue: (r) => r.summary.p90,
+        render: (r) => r.summary.p90.toFixed(2),
+      },
+      {
+        key: "p95",
+        label: "P95",
+        numeric: true,
+        sortValue: (r) => r.summary.p95,
+        render: (r) => r.summary.p95.toFixed(2),
+      },
+      {
+        key: "p99",
+        label: "P99",
+        numeric: true,
+        sortValue: (r) => r.summary.p99,
+        render: (r) => r.summary.p99.toFixed(2),
+      },
+    ],
+    []
+  );
+
+  const itemColumns = useMemo<SortableColumn<ItemExecution>[]>(
+    () => [
+      {
+        key: "item",
+        label: "Item / Turn",
+        sortValue: (it) => `${it.dataset_item_id}_${it.turn_index}_${it.iteration}`,
+        render: (it) => (
+          <div>
+            <strong className="mono">{it.dataset_item_id}</strong>{" "}
+            <span className="badge mono">
+              T{it.turn_index + 1} · {it.is_warmup ? "Warmup" : `Iter ${it.iteration}`}
+            </span>
+            <div
+              style={{
+                fontSize: 11.5,
+                color: "var(--text-muted)",
+                maxWidth: 280,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {it.output_text || it.error_message || it.prompt_preview}
+            </div>
+          </div>
+        ),
+      },
+      {
+        key: "status",
+        label: "Status",
+        sortValue: (it) => it.status,
+        render: (it) => (
+          <span className={`badge ${it.status === "complete" ? "ok" : "err"}`}>{it.status}</span>
+        ),
+      },
+      {
+        key: "ttft",
+        label: "TTFT (ms)",
+        numeric: true,
+        sortValue: (it) => it.metrics.ttft_ms ?? null,
+        render: (it) =>
+          typeof it.metrics.ttft_ms === "number" ? it.metrics.ttft_ms.toFixed(0) : "—",
+      },
+      {
+        key: "tps",
+        label: "Decode (tok/s)",
+        numeric: true,
+        sortValue: (it) => it.metrics.tokens_per_second ?? null,
+        render: (it) =>
+          typeof it.metrics.tokens_per_second === "number"
+            ? it.metrics.tokens_per_second.toFixed(2)
+            : "—",
+      },
+      {
+        key: "kv",
+        label: "KV Hit",
+        numeric: true,
+        sortValue: (it) => it.metrics.cached_prompt_tokens ?? null,
+        render: (it) => {
+          const cached = it.metrics.cached_prompt_tokens;
+          if (!cached) return "0";
+          const pct =
+            typeof it.metrics.kv_hit_pct === "number"
+              ? ` (${it.metrics.kv_hit_pct.toFixed(0)}%)`
+              : "";
+          return `${cached}${pct}`;
+        },
+      },
+      {
+        key: "rss",
+        label: "Peak RSS",
+        numeric: true,
+        sortValue: (it) => it.metrics.peak_rss_mb ?? null,
+        render: (it) =>
+          typeof it.metrics.peak_rss_mb === "number" && it.metrics.peak_rss_mb > 0
+            ? `${it.metrics.peak_rss_mb.toFixed(0)} MB`
+            : "—",
+      },
+      {
+        key: "validators",
+        label: "P0 Checks / Perfetto",
+        sortable: false,
+        render: (it) => (
+          <div className="actions-row">
+            {it.evaluations.map((ev, idx) => {
+              const cls = ev.passed === true ? "ok" : ev.passed === false ? "err" : "";
+              const label =
+                ev.passed === true
+                  ? "PASS"
+                  : ev.passed === false
+                    ? "FAIL"
+                    : typeof ev.score === "number"
+                      ? ev.score.toFixed(2)
+                      : "N/A";
+              return (
+                <span key={`${ev.metric_name}-${idx}`} className={`badge ${cls}`}>
+                  {ev.metric_name}: {label}
+                </span>
+              );
+            })}
+            {it.trace && (
+              <button
+                type="button"
+                className="btn sm perfetto"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleOpenPerfetto(it.trace!.id);
+                }}
+              >
+                Perfetto ↗
+              </button>
+            )}
+          </div>
+        ),
+      },
+    ],
+    [handleOpenPerfetto]
+  );
 
   if (runs.length === 0) {
     return (
@@ -58,10 +301,13 @@ export function ReportView({ runs, selectedRunId, onSelectRun }: ReportViewProps
     );
   }
 
-  const statRows: Array<{ metric: string; summary: MetricSummary }> = detail
-    ? Object.entries(detail.summary_stats).map(([metric, summary]) => ({ metric, summary }))
-    : [];
   const activeItem: ItemExecution | undefined = detail?.items[selectedItemIdx];
+  const statusBadgeCls =
+    detail?.status === "complete"
+      ? "ok"
+      : detail?.status === "oom_killed" || detail?.status === "failed"
+        ? "err"
+        : "warn";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -89,30 +335,50 @@ export function ReportView({ runs, selectedRunId, onSelectRun }: ReportViewProps
           </select>
           {detail && (
             <>
-              <a className="btn sm" href={profilerApi.exportUrl(detail.id, "markdown")} download>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={exporting !== null}
+                onClick={() => void handleExport("markdown")}
+              >
                 Export MD
-              </a>
-              <a className="btn sm" href={profilerApi.exportUrl(detail.id, "csv")} download>
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={exporting !== null}
+                onClick={() => void handleExport("csv")}
+              >
                 Export CSV
-              </a>
-              <a className="btn sm" href={profilerApi.exportUrl(detail.id, "bundle")} download>
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={exporting !== null}
+                onClick={() => void handleExport("bundle")}
+              >
                 Export .mllmrun.zip
-              </a>
+              </button>
             </>
           )}
         </div>
       </div>
 
-      {perfettoNotice && (
-        <div className="alert ok" style={{ display: "flex", justifyContent: "space-between" }}>
-          <span>{perfettoNotice}</span>
-          <button type="button" className="btn sm" onClick={() => setPerfettoNotice(null)}>
+      {notice && (
+        <div
+          className={`alert ${notice.isError ? "err" : "ok"}`}
+          style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}
+        >
+          <span>{notice.text}</span>
+          <button type="button" className="btn sm" onClick={() => setNotice(null)}>
             Dismiss
           </button>
         </div>
       )}
 
-      {loading || !detail ? (
+      {loadErr ? (
+        <div className="alert err">{loadErr}</div>
+      ) : loading || !detail ? (
         <div className="card">Loading run provenance and telemetry…</div>
       ) : (
         <>
@@ -126,23 +392,25 @@ export function ReportView({ runs, selectedRunId, onSelectRun }: ReportViewProps
                   {detail.config.engine} · {(detail.actual_backend || detail.config.backend).toUpperCase()}
                 </span>
                 <span className="badge purple mono">Perfetto: {detail.config.perfetto.preset}</span>
-                <span className={`badge ${detail.status === "complete" ? "ok" : detail.status === "oom_killed" ? "err" : "warn"}`}>
-                  {detail.status.toUpperCase()}
-                </span>
+                <span className={`badge ${statusBadgeCls}`}>{detail.status.toUpperCase()}</span>
               </div>
             </div>
             <div className="grid-3" style={{ fontSize: 12 }}>
               <div>
                 <div style={{ fontWeight: 700, marginBottom: 4 }}>Attached Hardware</div>
-                <div>{detail.device_snapshot.model} ({detail.device_snapshot.serial})</div>
+                <div>
+                  {detail.device_snapshot.model} ({detail.device_snapshot.serial})
+                </div>
                 <div className="mono" style={{ color: "var(--text-muted)" }}>
                   SoC: {detail.device_snapshot.soc} · {detail.device_snapshot.cpu_cores} cores
                 </div>
                 <div className="mono" style={{ color: "var(--text-muted)" }}>
-                  GPU: {detail.device_snapshot.gpu_renderer} (Vulkan {detail.device_snapshot.vulkan_version})
+                  GPU: {detail.device_snapshot.gpu_renderer} (Vulkan{" "}
+                  {detail.device_snapshot.vulkan_version})
                 </div>
                 <div className="mono" style={{ color: "var(--text-muted)" }}>
-                  NPU: {detail.device_snapshot.npu_info} · RAM {(detail.device_snapshot.total_ram_mb / 1024).toFixed(1)} GB
+                  NPU: {detail.device_snapshot.npu_info} · RAM{" "}
+                  {(detail.device_snapshot.total_ram_mb / 1024).toFixed(1)} GB
                 </div>
               </div>
               <div>
@@ -151,10 +419,13 @@ export function ReportView({ runs, selectedRunId, onSelectRun }: ReportViewProps
                   {detail.software_snapshot.os_version} (API {detail.software_snapshot.sdk_int})
                 </div>
                 <div className="mono" style={{ color: "var(--text-muted)" }}>
-                  Kernel: {detail.software_snapshot.kernel_version} · SELinux: {detail.software_snapshot.selinux_mode}
+                  Kernel: {detail.software_snapshot.kernel_version} · SELinux:{" "}
+                  {detail.software_snapshot.selinux_mode}
                 </div>
                 <div className="mono" style={{ color: "var(--text-muted)" }}>
-                  Engine: {detail.software_snapshot.engine_versions[detail.config.engine] || detail.software_snapshot.harness_version}
+                  Engine:{" "}
+                  {detail.software_snapshot.engine_versions[detail.config.engine] ||
+                    detail.software_snapshot.harness_version}
                 </div>
               </div>
               <div>
@@ -265,7 +536,9 @@ export function ReportView({ runs, selectedRunId, onSelectRun }: ReportViewProps
                     <option key={it.id} value={i}>
                       #{i + 1} {it.is_warmup ? "[WARMUP] " : ""}
                       {it.dataset_item_id} (T{it.turn_index + 1}, Iter {it.iteration}) ·{" "}
-                      {it.metrics.tokens_per_second?.toFixed(1) ?? it.status} tok/s
+                      {typeof it.metrics.tokens_per_second === "number"
+                        ? `${it.metrics.tokens_per_second.toFixed(1)} tok/s`
+                        : it.status}
                       {it.trace ? " · [Perfetto]" : ""}
                     </option>
                   ))}
@@ -282,70 +555,7 @@ export function ReportView({ runs, selectedRunId, onSelectRun }: ReportViewProps
                 caption="Statistical Summary Across Measured Items"
                 rows={statRows}
                 rowKey={(r) => r.metric}
-                columns={[
-                  {
-                    key: "metric",
-                    label: "Metric",
-                    sortValue: (r) => r.metric,
-                    render: (r) => <span className="mono">{r.metric}</span>,
-                  },
-                  {
-                    key: "count",
-                    label: "N",
-                    numeric: true,
-                    sortValue: (r) => r.summary.count,
-                    render: (r) => r.summary.count,
-                  },
-                  {
-                    key: "mean",
-                    label: "Mean",
-                    numeric: true,
-                    sortValue: (r) => r.summary.mean,
-                    render: (r) => r.summary.mean.toFixed(2),
-                  },
-                  {
-                    key: "std",
-                    label: "Std",
-                    numeric: true,
-                    sortValue: (r) => r.summary.std,
-                    render: (r) => r.summary.std.toFixed(2),
-                  },
-                  {
-                    key: "cv",
-                    label: "CV%",
-                    numeric: true,
-                    sortValue: (r) => r.summary.cv_pct,
-                    render: (r) => `${r.summary.cv_pct.toFixed(1)}%`,
-                  },
-                  {
-                    key: "p50",
-                    label: "P50",
-                    numeric: true,
-                    sortValue: (r) => r.summary.p50,
-                    render: (r) => r.summary.p50.toFixed(2),
-                  },
-                  {
-                    key: "p90",
-                    label: "P90",
-                    numeric: true,
-                    sortValue: (r) => r.summary.p90,
-                    render: (r) => r.summary.p90.toFixed(2),
-                  },
-                  {
-                    key: "p95",
-                    label: "P95",
-                    numeric: true,
-                    sortValue: (r) => r.summary.p95,
-                    render: (r) => r.summary.p95.toFixed(2),
-                  },
-                  {
-                    key: "p99",
-                    label: "P99",
-                    numeric: true,
-                    sortValue: (r) => r.summary.p99,
-                    render: (r) => r.summary.p99.toFixed(2),
-                  },
-                ]}
+                columns={statColumns}
               />
             </div>
           )}
@@ -360,92 +570,7 @@ export function ReportView({ runs, selectedRunId, onSelectRun }: ReportViewProps
                 const idx = detail.items.findIndex((x) => x.id === it.id);
                 if (idx >= 0) setSelectedItemIdx(idx);
               }}
-              columns={[
-                {
-                  key: "item",
-                  label: "Item / Turn",
-                  sortValue: (it) => `${it.dataset_item_id}_${it.turn_index}_${it.iteration}`,
-                  render: (it) => (
-                    <div>
-                      <strong className="mono">{it.dataset_item_id}</strong>{" "}
-                      <span className="badge mono">
-                        T{it.turn_index + 1} · {it.is_warmup ? "Warmup" : `Iter ${it.iteration}`}
-                      </span>
-                      <div style={{ fontSize: 11.5, color: "var(--text-muted)", maxWidth: 280, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {it.output_text || it.error_message || it.prompt_preview}
-                      </div>
-                    </div>
-                  ),
-                },
-                {
-                  key: "status",
-                  label: "Status",
-                  sortValue: (it) => it.status,
-                  render: (it) => (
-                    <span className={`badge ${it.status === "complete" ? "ok" : "err"}`}>
-                      {it.status}
-                    </span>
-                  ),
-                },
-                {
-                  key: "ttft",
-                  label: "TTFT (ms)",
-                  numeric: true,
-                  sortValue: (it) => it.metrics.ttft_ms ?? -1,
-                  render: (it) => it.metrics.ttft_ms?.toFixed(0) ?? "—",
-                },
-                {
-                  key: "tps",
-                  label: "Decode (tok/s)",
-                  numeric: true,
-                  sortValue: (it) => it.metrics.tokens_per_second ?? -1,
-                  render: (it) => it.metrics.tokens_per_second?.toFixed(2) ?? "—",
-                },
-                {
-                  key: "kv",
-                  label: "KV Hit",
-                  numeric: true,
-                  sortValue: (it) => it.metrics.cached_prompt_tokens ?? 0,
-                  render: (it) =>
-                    it.metrics.cached_prompt_tokens
-                      ? `${it.metrics.cached_prompt_tokens} (${it.metrics.kv_hit_pct?.toFixed(0)}%)`
-                      : "0",
-                },
-                {
-                  key: "rss",
-                  label: "Peak RSS",
-                  numeric: true,
-                  sortValue: (it) => it.metrics.peak_rss_mb ?? 0,
-                  render: (it) =>
-                    it.metrics.peak_rss_mb ? `${it.metrics.peak_rss_mb.toFixed(0)} MB` : "—",
-                },
-                {
-                  key: "validators",
-                  label: "P0 Checks / Perfetto",
-                  sortable: false,
-                  render: (it) => (
-                    <div className="actions-row">
-                      {it.evaluations.map((ev, idx) => (
-                        <span key={idx} className={`badge ${ev.passed ? "ok" : "err"}`}>
-                          {ev.metric_name}: {ev.passed ? "PASS" : "FAIL"}
-                        </span>
-                      ))}
-                      {it.trace && (
-                        <button
-                          type="button"
-                          className="btn sm perfetto"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleOpenPerfetto(it.trace!.id);
-                          }}
-                        >
-                          Perfetto ↗
-                        </button>
-                      )}
-                    </div>
-                  ),
-                },
-              ]}
+              columns={itemColumns}
             />
           </div>
         </>

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { profilerApi, subscribeEvents } from "./api/client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { DAEMON_DISPLAY_URL, profilerApi, subscribeEvents } from "./api/client";
 import type {
   DaemonHealth,
   DatasetRecord,
@@ -18,6 +18,31 @@ import { ReportView } from "./views/ReportView";
 
 type Page = "fleet" | "catalog" | "matrix" | "monitor" | "report" | "compare";
 
+const REFRESH_EVENT_TYPES = new Set([
+  "run_started",
+  "run_completed",
+  "experiment_started",
+  "experiment_paused",
+  "experiment_resumed",
+  "experiment_cancel_requested",
+  "experiment_completed",
+  "fleet_updated",
+]);
+
+function mergeEvents(existing: LiveEvent[], incoming: LiveEvent[]): LiveEvent[] {
+  const seenSeq = new Set<number>();
+  const merged: LiveEvent[] = [];
+  for (const ev of [...existing, ...incoming]) {
+    if (ev.type === "ping" || ev.type === "pong") continue;
+    if (typeof ev.seq === "number" && Number.isFinite(ev.seq)) {
+      if (seenSeq.has(ev.seq)) continue;
+      seenSeq.add(ev.seq);
+    }
+    merged.push(ev);
+  }
+  return merged.slice(-150);
+}
+
 export function App() {
   const [page, setPage] = useState<Page>("fleet");
   const [theme, setTheme] = useState<"system" | "dark" | "light">("dark");
@@ -31,6 +56,10 @@ export function App() {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [daemonErr, setDaemonErr] = useState<string | null>(null);
 
+  const refreshControllerRef = useRef<AbortController | null>(null);
+  const debounceTimerRef = useRef<number | undefined>(undefined);
+  const hadDaemonErrRef = useRef(false);
+
   useEffect(() => {
     const html = document.documentElement;
     if (theme === "system") {
@@ -41,52 +70,96 @@ export function App() {
   }, [theme]);
 
   const refreshAll = useCallback(async () => {
+    refreshControllerRef.current?.abort();
+    const controller = new AbortController();
+    refreshControllerRef.current = controller;
+    const { signal } = controller;
     try {
       const [h, d, m, ds, exps, rns, evs] = await Promise.all([
-        profilerApi.health(),
-        profilerApi.devices(),
-        profilerApi.models(),
-        profilerApi.datasets(),
-        profilerApi.experiments(),
-        profilerApi.runs(),
-        profilerApi.recentEvents(),
+        profilerApi.health(signal),
+        profilerApi.devices(signal),
+        profilerApi.models(signal),
+        profilerApi.datasets(signal),
+        profilerApi.experiments(signal),
+        profilerApi.runs(undefined, signal),
+        profilerApi.recentEvents(signal),
       ]);
+      if (signal.aborted) return;
       setHealth(h);
       setDevices(d);
       setModels(m);
       setDatasets(ds);
       setExperiments(exps);
       setRuns(rns);
-      setEvents(evs);
+      setEvents((prev) => mergeEvents(evs, prev));
+      hadDaemonErrRef.current = false;
       setDaemonErr(null);
     } catch (err) {
+      if (signal.aborted) return;
+      hadDaemonErrRef.current = true;
       setDaemonErr(
-        `Unable to reach Python profiling daemon at :8765 (${String(err)}). Start it with: mllm-prof serve --mock`
+        `Unable to reach Python profiling daemon at ${DAEMON_DISPLAY_URL} (${String(err)}). Start it with: mllm-prof serve --mock`
       );
     }
   }, []);
 
-  useEffect(() => {
-    refreshAll();
-    const unsub = subscribeEvents((ev) => {
-      setEvents((prev) => [...prev.slice(-150), ev]);
-      if (
-        ["run_started", "run_completed", "experiment_completed", "fleet_updated"].includes(ev.type)
-      ) {
-        refreshAll();
-      }
-    });
-    return unsub;
+  const scheduleRefresh = useCallback(() => {
+    if (debounceTimerRef.current !== undefined) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = undefined;
+      void refreshAll();
+    }, 250);
   }, [refreshAll]);
+
+  useEffect(() => {
+    void refreshAll();
+    const unsub = subscribeEvents(
+      (ev) => {
+        setEvents((prev) => mergeEvents(prev, [ev]));
+        if (REFRESH_EVENT_TYPES.has(ev.type)) {
+          scheduleRefresh();
+        }
+      },
+      {
+        onOpen: () => {
+          if (hadDaemonErrRef.current) {
+            void refreshAll();
+          }
+        },
+      }
+    );
+    return () => {
+      unsub();
+      if (debounceTimerRef.current !== undefined) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+      refreshControllerRef.current?.abort();
+    };
+  }, [refreshAll, scheduleRefresh]);
 
   const navItems: Array<{ id: Page; label: string; badge?: string | number }> = [
     { id: "fleet", label: "Fleet & Devices", badge: devices.length },
     { id: "catalog", label: "Models & Datasets", badge: `${models.length}/${datasets.length}` },
     { id: "matrix", label: "Matrix Builder" },
-    { id: "monitor", label: "Live Monitor", badge: experiments.filter((e) => e.status === "running").length || undefined },
+    {
+      id: "monitor",
+      label: "Live Monitor",
+      badge: experiments.filter((e) => e.status === "running").length || undefined,
+    },
     { id: "report", label: "Run Reports & Traces", badge: runs.length },
     { id: "compare", label: "Compare Lab" },
   ];
+
+  const daemonHostLabel = (() => {
+    try {
+      const u = new URL(DAEMON_DISPLAY_URL);
+      return u.port ? `:${u.port}` : u.host;
+    } catch {
+      return DAEMON_DISPLAY_URL;
+    }
+  })();
 
   return (
     <div className="workbench">
@@ -118,7 +191,7 @@ export function App() {
 
         <div className="sidebar-footer">
           <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-            Daemon: {daemonErr ? "OFFLINE" : "Python :8765"}
+            Daemon: {daemonErr ? "OFFLINE" : `Python ${daemonHostLabel}`}
             <br />
             ADB: {health?.adb_available ? "Ready" : "Not on PATH"}
           </div>
@@ -147,7 +220,7 @@ export function App() {
             models={models}
             datasets={datasets}
             onLaunched={() => {
-              refreshAll();
+              void refreshAll();
               setPage("monitor");
             }}
           />
@@ -187,7 +260,9 @@ export function App() {
                     ? "accent"
                     : d.state === "cooling_down"
                       ? "warn"
-                      : "ok"
+                      : d.state === "error" || d.state === "offline"
+                        ? "err"
+                        : "ok"
                 }`}
               />
               {d.alias || d.serial} · {d.battery_temp_c ?? "—"}°C · {d.battery_level_pct ?? "—"}%

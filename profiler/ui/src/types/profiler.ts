@@ -71,6 +71,8 @@ export interface ModelArtifact {
   bytes: number;
   sha256: string;
   local_path: string;
+  projector_path?: string;
+  projector_bytes?: number;
   supports_mtp: boolean;
   supports_npu: boolean;
   supports_gpu: boolean;
@@ -90,9 +92,9 @@ export interface DatasetRecord {
   items: Array<{
     id: string;
     category: string;
-    prompt?: string;
+    prompt?: string | null;
     turns?: Array<{ prompt: string }>;
-    json_mode?: boolean;
+    json_mode?: boolean | null;
   }>;
 }
 
@@ -273,6 +275,7 @@ export interface ComparisonReport {
     string,
     Array<{
       metric: string;
+      direction?: "higher_better" | "lower_better";
       baseline_mean: number | null;
       candidate_mean: number | null;
       delta_pct: number | null;
@@ -310,6 +313,7 @@ export interface DaemonHealth {
 
 export interface LiveEvent {
   type: string;
-  timestamp: string;
+  seq?: number;
+  timestamp?: string;
   [key: string]: unknown;
 }

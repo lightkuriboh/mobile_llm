@@ -84,54 +84,86 @@ export function MatrixBuilderView({
   // Map of `${deviceSerial}::${configId}` -> modelId (empty = unchecked)
   const [assignments, setAssignments] = useState<Record<string, string>>({});
   const [yamlText, setYamlText] = useState("");
+  const [yamlDirty, setYamlDirty] = useState(false);
   const [preflight, setPreflight] = useState<PreflightResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
 
-  // Initialize sensible default sparse matrix when devices appear
+  // Sync selectedDataset once datasets finish loading asynchronously.
+  useEffect(() => {
+    if (datasets.length === 0) return;
+    if (!datasets.some((d) => d.id === selectedDataset)) {
+      setSelectedDataset(datasets[0].id);
+    }
+  }, [datasets, selectedDataset]);
+
+  // Initialize sensible default sparse matrix when devices appear, validating against loaded models.
   useEffect(() => {
     if (devices.length === 0 || Object.keys(assignments).length > 0) return;
+    const modelIds = new Set(models.map((m) => m.id));
+    const pickModel = (preferred: string, engine: string): string => {
+      if (modelIds.size === 0 || modelIds.has(preferred)) return preferred;
+      return models.find((m) => m.engine === engine)?.id ?? "";
+    };
     const init: Record<string, string> = {};
     for (const d of devices) {
       if (d.total_ram_mb >= 10000) {
-        init[`${d.serial}::app_llama_vulkan_q8kv`] = "e4bQ4";
-        init[`${d.serial}::native_llama_vulkan_q8kv`] = "e4bQ4";
+        const llamaModel = pickModel("e4bQ4", "llama_cpp");
+        if (llamaModel) {
+          init[`${d.serial}::app_llama_vulkan_q8kv`] = llamaModel;
+          init[`${d.serial}::native_llama_vulkan_q8kv`] = llamaModel;
+        }
         if (d.pixel_tpu_detected) {
-          init[`${d.serial}::app_litert_npu_mtp`] = "e4bLite";
+          const liteModel = pickModel("e4bLite", "litert_lm");
+          if (liteModel) {
+            init[`${d.serial}::app_litert_npu_mtp`] = liteModel;
+          }
         }
       } else {
-        init[`${d.serial}::app_llama_vulkan_q8kv`] = "qwen3_06b_q8";
+        const smallModel = pickModel("qwen3_06b_q8", "llama_cpp");
+        if (smallModel) {
+          init[`${d.serial}::app_llama_vulkan_q8kv`] = smallModel;
+        }
       }
     }
     setAssignments(init);
-  }, [devices]);
+  }, [devices, models]);
+
+  const q = (val: string) => JSON.stringify(val);
 
   const buildYamlFromVisual = (): string => {
     const dsObj = datasets.find((d) => d.id === selectedDataset);
     const dsPath = dsObj?.path || `../datasets/${selectedDataset}.jsonl`;
+    const safeTemp = Number.isFinite(targetTempC) ? targetTempC : 34;
     const cfgLines = configs
       .map((c) => {
+        const runner =
+          c.harnessMode === "native_cli"
+            ? c.runner && c.runner !== "pocket_chat_apk"
+              ? c.runner
+              : "llama-cli"
+            : "pocket_chat_apk";
         const flags =
           c.harnessMode === "app"
             ? `        package_id: "dev.localchat.mobile_llm_app"\n        build_flavor: "release"`
-            : `        runner: "${c.runner}"\n        binary_path: "/data/local/tmp/mllm_profiler/bin/${c.runner}"\n        extra_args: ["--no-display-prompt", "--flash-attn"]`;
+            : `        runner: ${q(runner)}\n        binary_path: ${q(`/data/local/tmp/mllm_profiler/bin/${runner}`)}\n        extra_args: ["--no-display-prompt", "--flash-attn"]`;
         return (
-          `  ${c.id}:\n` +
+          `  ${q(c.id)}:\n` +
           `    harness:\n` +
-          `      mode: "${c.harnessMode}"\n` +
+          `      mode: ${q(c.harnessMode)}\n` +
           `      flags:\n${flags}\n` +
-          `    engine: "${c.engine}"\n` +
-          `    backend: "${c.backend}"\n` +
+          `    engine: ${q(c.engine)}\n` +
+          `    backend: ${q(c.backend)}\n` +
           `    context_window: 2048\n` +
           `    max_output_tokens: 96\n` +
-          `    threads: ${c.threads}\n` +
-          `    kv_cache_type: "${c.kvCache}"\n` +
+          `    threads: ${Number.isFinite(c.threads) ? c.threads : 4}\n` +
+          `    kv_cache_type: ${q(c.kvCache)}\n` +
           `    flash_attention: true\n` +
           `    temperature: 0.0\n` +
           `    seed: 42\n` +
-          `    speculative_mode: "${c.speculative}"\n` +
-          `    execution: { warmups: 1, repeats: ${c.repeats}, reset_mode: "reset_kv_session" }\n` +
-          `    perfetto: { preset: "${c.perfettoPreset}", retention: "first_and_anomalies" }`
+          `    speculative_mode: ${q(c.speculative)}\n` +
+          `    execution: { warmups: 1, repeats: ${Number.isFinite(c.repeats) ? c.repeats : 2}, reset_mode: "reset_kv_session" }\n` +
+          `    perfetto: { preset: ${q(c.perfettoPreset)}, retention: "first_and_anomalies" }`
         );
       })
       .join("\n\n");
@@ -143,43 +175,56 @@ export function MatrixBuilderView({
         const modelId = assignments[`${dev.serial}::${cfg.id}`];
         if (modelId) {
           runs.push(
-            `      - { model: "${modelId}", config: "${cfg.id}", dataset: "${selectedDataset}" }`
+            `      - { model: ${q(modelId)}, config: ${q(cfg.id)}, dataset: ${q(selectedDataset)} }`
           );
         }
       }
       if (runs.length > 0) {
-        matrixBlocks.push(`  - device: "${dev.serial}"\n    runs:\n${runs.join("\n")}`);
+        matrixBlocks.push(`  - device: ${q(dev.serial)}\n    runs:\n${runs.join("\n")}`);
       }
     }
 
     return (
       `experiment:\n` +
-      `  name: "${expName}"\n` +
+      `  name: ${q(expName)}\n` +
       `  thermal_policy:\n` +
       `    cooldown_between_runs: ${cooldownEnabled}\n` +
-      `    target_battery_temp_c: ${targetTempC}.0\n` +
+      `    target_battery_temp_c: ${safeTemp}\n` +
       `    require_thermal_status: "NONE"\n` +
       `    max_cooldown_sec: 180\n` +
       `  hygiene:\n` +
       `    airplane_mode: ${airplaneMode}\n` +
       `    min_battery_pct: 20\n\n` +
       `datasets:\n` +
-      `  ${selectedDataset}:\n` +
-      `    path: "${dsPath}"\n` +
+      `  ${q(selectedDataset)}:\n` +
+      `    path: ${q(dsPath)}\n` +
       `    validators: ["valid_json_when_requested", "expected_contains"]\n\n` +
       `configs:\n${cfgLines}\n\n` +
       `matrix:\n${matrixBlocks.join("\n\n") || "  []"}\n`
     );
   };
 
-  const activeYaml = tab === "yaml" && yamlText.trim() ? yamlText : buildYamlFromVisual();
+  const assignedCellCount = devices.reduce(
+    (sum, dev) =>
+      sum + configs.filter((cfg) => Boolean(assignments[`${dev.serial}::${cfg.id}`])).length,
+    0
+  );
+  const canLaunch =
+    tab === "yaml" ? yamlText.trim().length > 0 : assignedCellCount > 0;
+
+  const activeYaml = tab === "yaml" && yamlDirty ? yamlText : buildYamlFromVisual();
 
   const handleLoadSample = async () => {
-    const res = await profilerApi.sampleManifest();
-    setYamlText(res.yaml);
-    setTab("yaml");
-    setPreflight(null);
     setError(null);
+    try {
+      const res = await profilerApi.sampleManifest();
+      setYamlText(res.yaml);
+      setYamlDirty(true);
+      setTab("yaml");
+      setPreflight(null);
+    } catch (err) {
+      setError(`Failed to load sample YAML: ${String(err)}`);
+    }
   };
 
   const handleValidate = async () => {
@@ -193,6 +238,10 @@ export function MatrixBuilderView({
   };
 
   const handleLaunch = async () => {
+    if (!canLaunch) {
+      setError("Assign at least one device × config cell (or enter YAML) before launching.");
+      return;
+    }
     setError(null);
     setLaunching(true);
     try {
@@ -206,7 +255,18 @@ export function MatrixBuilderView({
   };
 
   const updateConfig = (idx: number, patch: Partial<ConfigDraft>) => {
-    setConfigs((prev) => prev.map((c, i) => (i === idx ? { ...c, ...patch } : c)));
+    setConfigs((prev) =>
+      prev.map((c, i) => {
+        if (i !== idx) return c;
+        const next = { ...c, ...patch };
+        if (patch.harnessMode === "native_cli" && next.runner === "pocket_chat_apk") {
+          next.runner = "llama-cli";
+        } else if (patch.harnessMode === "app") {
+          next.runner = "pocket_chat_apk";
+        }
+        return next;
+      })
+    );
   };
 
   return (
@@ -230,7 +290,7 @@ export function MatrixBuilderView({
           <button
             type="button"
             className="btn primary"
-            disabled={launching}
+            disabled={launching || !canLaunch}
             onClick={handleLaunch}
           >
             {launching ? "Launching…" : "▶ Launch Fleet Experiment"}
@@ -255,7 +315,7 @@ export function MatrixBuilderView({
           className="tab-btn"
           aria-selected={tab === "yaml"}
           onClick={() => {
-            if (!yamlText.trim()) setYamlText(buildYamlFromVisual());
+            if (!yamlDirty) setYamlText(buildYamlFromVisual());
             setTab("yaml");
           }}
         >
@@ -491,7 +551,10 @@ export function MatrixBuilderView({
             <button
               type="button"
               className="btn sm"
-              onClick={() => setYamlText(buildYamlFromVisual())}
+              onClick={() => {
+                setYamlText(buildYamlFromVisual());
+                setYamlDirty(false);
+              }}
             >
               Regenerate from Visual Grid
             </button>
@@ -501,7 +564,10 @@ export function MatrixBuilderView({
             className="textarea code"
             style={{ minHeight: 420 }}
             value={yamlText}
-            onChange={(e) => setYamlText(e.target.value)}
+            onChange={(e) => {
+              setYamlText(e.target.value);
+              setYamlDirty(true);
+            }}
           />
         </div>
       )}

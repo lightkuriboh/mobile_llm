@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ItemExecution } from "../types/profiler";
 
 interface MultiTrackChartProps {
@@ -12,6 +12,16 @@ interface Series {
   points: Array<[number, number]>;
 }
 
+function maxFinite(floor: number, values: Iterable<number>): number {
+  let m = floor;
+  for (const v of values) {
+    if (Number.isFinite(v) && v > m) {
+      m = v;
+    }
+  }
+  return m;
+}
+
 /**
  * Synchronized multi-track SVG chart correlating:
  * 1. Decode ITL (ms) & Rolling Tok/s
@@ -22,45 +32,220 @@ interface Series {
  */
 export function MultiTrackChart({ item, onOpenPerfetto }: MultiTrackChartProps) {
   const [hoverMs, setHoverMs] = useState<number | null>(null);
+  const rafRef = useRef<number | null>(null);
   const width = 820;
   const padL = 56;
   const padR = 16;
   const plotW = width - padL - padR;
 
-  const maxT = useMemo(() => {
-    const candidates = [
-      item.metrics.elapsed_ms || 1000,
-      ...item.health_samples.map((s) => s.t_ms),
-      ...item.token_timestamps_ms,
-      ...(item.trace?.phase_markers.map((p) => p.end_ms) ?? []),
-    ];
-    return Math.max(200, ...candidates);
-  }, [item]);
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, []);
 
-  const toX = (tMs: number) => padL + Math.max(0, Math.min(1, tMs / maxT)) * plotW;
+  const scheduleHover = (nextMs: number | null) => {
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+    }
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = null;
+      setHoverMs(nextMs);
+    });
+  };
+
+  // Older persisted records may store token_timestamps_ms starting after load_ms.
+  // Align them onto the shared timeline without double-shifting records already anchored at t=0.
+  const tokenOffsetMs = useMemo(() => {
+    const loadMs = item.metrics.load_ms ?? 0;
+    const firstTok = item.token_timestamps_ms[0];
+    if (
+      Number.isFinite(loadMs) &&
+      loadMs > 0 &&
+      typeof firstTok === "number" &&
+      Number.isFinite(firstTok) &&
+      firstTok < loadMs * 0.9
+    ) {
+      return loadMs;
+    }
+    return 0;
+  }, [item.metrics.load_ms, item.token_timestamps_ms]);
+
+  const maxT = useMemo(() => {
+    let m = 200;
+    if (Number.isFinite(item.metrics.elapsed_ms) && item.metrics.elapsed_ms > m) {
+      m = item.metrics.elapsed_ms;
+    }
+    for (const s of item.health_samples) {
+      if (Number.isFinite(s.t_ms) && s.t_ms > m) m = s.t_ms;
+    }
+    for (const ts of item.token_timestamps_ms) {
+      const shifted = ts + tokenOffsetMs;
+      if (Number.isFinite(shifted) && shifted > m) m = shifted;
+    }
+    if (item.rolling_tps) {
+      for (const p of item.rolling_tps) {
+        const shifted = p.t_ms + tokenOffsetMs;
+        if (Number.isFinite(shifted) && shifted > m) m = shifted;
+      }
+    }
+    if (item.trace) {
+      for (const p of item.trace.phase_markers) {
+        if (Number.isFinite(p.end_ms) && p.end_ms > m) m = p.end_ms;
+      }
+    }
+    return m;
+  }, [item, tokenOffsetMs]);
+
+  const toX = (tMs: number) => {
+    if (!Number.isFinite(tMs) || maxT <= 0) return padL;
+    return padL + Math.max(0, Math.min(1, tMs / maxT)) * plotW;
+  };
 
   const itlPoints = useMemo<Array<[number, number]>>(() => {
     const pts: Array<[number, number]> = [];
     for (let i = 1; i < item.token_timestamps_ms.length; i++) {
-      const dt = Math.max(0, item.token_timestamps_ms[i] - item.token_timestamps_ms[i - 1]);
-      pts.push([item.token_timestamps_ms[i], dt]);
+      const curr = item.token_timestamps_ms[i];
+      const prev = item.token_timestamps_ms[i - 1];
+      if (!Number.isFinite(curr) || !Number.isFinite(prev)) continue;
+      const dt = Math.max(0, curr - prev);
+      pts.push([curr + tokenOffsetMs, dt]);
     }
     return pts;
-  }, [item.token_timestamps_ms]);
+  }, [item.token_timestamps_ms, tokenOffsetMs]);
 
-  const ramMax = useMemo(() => {
-    const vals = item.health_samples.flatMap((s) => [
-      s.app_rss_mb,
-      s.device_avail_ram_mb ?? 0,
-      s.device_total_ram_mb ?? 0,
-    ]);
-    return Math.max(512, ...vals);
+  const rollingTpsSeries = useMemo<Series[]>(() => {
+    if (!item.rolling_tps || item.rolling_tps.length === 0) return [];
+    const pts: Array<[number, number]> = [];
+    for (const p of item.rolling_tps) {
+      if (Number.isFinite(p.t_ms) && Number.isFinite(p.tps)) {
+        pts.push([p.t_ms + tokenOffsetMs, p.tps]);
+      }
+    }
+    return pts.length > 0 ? [{ label: "Rolling Tok/s", color: "var(--ok)", points: pts }] : [];
+  }, [item.rolling_tps, tokenOffsetMs]);
+
+  const rollingTpsMax = useMemo(() => {
+    if (rollingTpsSeries.length === 0) return 10;
+    return maxFinite(10, rollingTpsSeries[0].points.map((p) => p[1])) * 1.15;
+  }, [rollingTpsSeries]);
+
+  const memSeries = useMemo<Series[]>(() => {
+    const out: Series[] = [
+      {
+        label: "App RSS",
+        color: "var(--accent)",
+        points: item.health_samples
+          .filter((s) => Number.isFinite(s.t_ms) && Number.isFinite(s.app_rss_mb))
+          .map((s): [number, number] => [s.t_ms, s.app_rss_mb]),
+      },
+    ];
+    const pssPts = item.health_samples
+      .filter((s) => Number.isFinite(s.t_ms) && s.app_pss_mb !== null && Number.isFinite(s.app_pss_mb))
+      .map((s): [number, number] => [s.t_ms, s.app_pss_mb!]);
+    if (pssPts.length > 0) {
+      out.push({ label: "App PSS", color: "var(--purple)", points: pssPts });
+    }
+    const availPts = item.health_samples
+      .filter(
+        (s) =>
+          Number.isFinite(s.t_ms) &&
+          s.device_avail_ram_mb !== null &&
+          Number.isFinite(s.device_avail_ram_mb)
+      )
+      .map((s): [number, number] => [s.t_ms, s.device_avail_ram_mb!]);
+    if (availPts.length > 0) {
+      out.push({ label: "Device Free RAM", color: "var(--teal)", points: availPts });
+    }
+    return out;
   }, [item.health_samples]);
 
+  // Scale Y-axis strictly to plotted memory series (excluding unplotted device_total_ram_mb).
+  const ramMax = useMemo(() => {
+    let m = 512;
+    for (const s of memSeries) {
+      for (const [, v] of s.points) {
+        if (Number.isFinite(v) && v > m) m = v;
+      }
+    }
+    return m * 1.1;
+  }, [memSeries]);
+
   const itlMax = useMemo(
-    () => Math.max(40, ...itlPoints.map((p) => p[1])) * 1.15,
+    () => maxFinite(40, itlPoints.map((p) => p[1])) * 1.15,
     [itlPoints]
   );
+
+  const computeSeries = useMemo<Series[]>(() => {
+    const out: Series[] = [
+      {
+        label: "CPU %",
+        color: "var(--teal)",
+        points: item.health_samples
+          .filter((s) => Number.isFinite(s.t_ms) && s.cpu_percent !== null && Number.isFinite(s.cpu_percent))
+          .map((s): [number, number] => [s.t_ms, s.cpu_percent!]),
+      },
+    ];
+    const gpuPts = item.health_samples
+      .filter((s) => Number.isFinite(s.t_ms) && s.gpu_percent !== null && Number.isFinite(s.gpu_percent))
+      .map((s): [number, number] => [s.t_ms, s.gpu_percent!]);
+    if (gpuPts.length > 0) {
+      out.push({ label: "GPU %", color: "var(--purple)", points: gpuPts });
+    }
+    const tpuPts = item.health_samples
+      .filter((s) => Number.isFinite(s.t_ms) && s.tpu_percent !== null && Number.isFinite(s.tpu_percent))
+      .map((s): [number, number] => [s.t_ms, s.tpu_percent!]);
+    if (tpuPts.length > 0) {
+      out.push({ label: "Pixel TPU %", color: "var(--orange)", points: tpuPts });
+    }
+    return out;
+  }, [item.health_samples]);
+
+  const tempPowerSeries = useMemo<Series[]>(() => {
+    const out: Series[] = [];
+    const tempPts = item.health_samples
+      .filter(
+        (s) =>
+          Number.isFinite(s.t_ms) &&
+          s.battery_temp_c !== null &&
+          Number.isFinite(s.battery_temp_c)
+      )
+      .map((s): [number, number] => [s.t_ms, s.battery_temp_c!]);
+    if (tempPts.length > 0) {
+      out.push({ label: "Battery °C", color: "var(--warn)", points: tempPts });
+    }
+    const powerPts = item.health_samples
+      .filter((s) => Number.isFinite(s.t_ms) && s.power_w !== null && Number.isFinite(s.power_w))
+      .map((s): [number, number] => [s.t_ms, s.power_w! * 10]);
+    if (powerPts.length > 0) {
+      out.push({ label: "Power (W × 10)", color: "var(--err)", points: powerPts });
+    }
+    return out;
+  }, [item.health_samples]);
+
+  const tempPowerMax = useMemo(() => {
+    let m = 75;
+    for (const s of tempPowerSeries) {
+      for (const [, v] of s.points) {
+        if (Number.isFinite(v) && v > m) m = v;
+      }
+    }
+    return m > 75 ? Math.ceil((m * 1.1) / 10) * 10 : 75;
+  }, [tempPowerSeries]);
+
+  const traceBaseSec = useMemo<number | null>(() => {
+    const sql = item.trace?.extracted_sql_metrics;
+    if (!sql) return null;
+    if (typeof sql.trace_start_sec === "number" && Number.isFinite(sql.trace_start_sec)) {
+      return sql.trace_start_sec;
+    }
+    if (sql.processor === "synthetic_mock_sql") {
+      return 1;
+    }
+    return null;
+  }, [item.trace]);
 
   const renderTrack = (
     title: string,
@@ -69,10 +254,14 @@ export function MultiTrackChart({ item, onOpenPerfetto }: MultiTrackChartProps) 
     seriesList: Series[],
     height = 108
   ) => {
+    const safeMaxY = Number.isFinite(maxY) && maxY > 0 ? maxY : 1;
     const padT = 10;
     const padB = 18;
     const plotH = height - padT - padB;
-    const toY = (v: number) => padT + (1 - Math.max(0, Math.min(1, v / maxY))) * plotH;
+    const toY = (v: number) => {
+      if (!Number.isFinite(v)) return padT + plotH;
+      return padT + (1 - Math.max(0, Math.min(1, v / safeMaxY))) * plotH;
+    };
 
     return (
       <div
@@ -112,15 +301,16 @@ export function MultiTrackChart({ item, onOpenPerfetto }: MultiTrackChartProps) 
           style={{ width: "100%", height: "auto", display: "block" }}
           onMouseMove={(e) => {
             const rect = e.currentTarget.getBoundingClientRect();
+            if (rect.width <= 0) return;
             const relX = ((e.clientX - rect.left) / rect.width) * width;
             const frac = Math.max(0, Math.min(1, (relX - padL) / plotW));
-            setHoverMs(frac * maxT);
+            scheduleHover(frac * maxT);
           }}
-          onMouseLeave={() => setHoverMs(null)}
+          onMouseLeave={() => scheduleHover(null)}
         >
           {[0, 0.5, 1].map((f) => {
             const y = padT + plotH * (1 - f);
-            const val = maxY * f;
+            const val = safeMaxY * f;
             const lbl =
               yUnit === "MB" && val >= 1024
                 ? `${(val / 1024).toFixed(1)}G`
@@ -163,8 +353,22 @@ export function MultiTrackChart({ item, onOpenPerfetto }: MultiTrackChartProps) 
           ))}
           {seriesList.map((s) => {
             if (s.points.length === 0) return null;
+            if (s.points.length === 1) {
+              const [t, v] = s.points[0];
+              return (
+                <circle
+                  key={s.label}
+                  cx={toX(t)}
+                  cy={toY(v)}
+                  r={3.5}
+                  fill={s.color}
+                />
+              );
+            }
             const d = s.points
-              .map(([t, v], idx) => `${idx === 0 ? "M" : "L"} ${toX(t).toFixed(1)} ${toY(v).toFixed(1)}`)
+              .map(
+                ([t, v], idx) => `${idx === 0 ? "M" : "L"} ${toX(t).toFixed(1)} ${toY(v).toFixed(1)}`
+              )
               .join(" ");
             return (
               <path
@@ -193,93 +397,6 @@ export function MultiTrackChart({ item, onOpenPerfetto }: MultiTrackChartProps) 
     );
   };
 
-  const memSeries: Series[] = [
-    {
-      label: "App RSS",
-      color: "var(--accent)",
-      points: item.health_samples.map((s) => [s.t_ms, s.app_rss_mb]),
-    },
-    ...(item.health_samples.some((s) => s.app_pss_mb !== null)
-      ? [
-          {
-            label: "App PSS",
-            color: "var(--purple)",
-            points: item.health_samples
-              .filter((s) => s.app_pss_mb !== null)
-              .map((s): [number, number] => [s.t_ms, s.app_pss_mb!]),
-          },
-        ]
-      : []),
-    ...(item.health_samples.some((s) => s.device_avail_ram_mb !== null)
-      ? [
-          {
-            label: "Device Free RAM",
-            color: "var(--teal)",
-            points: item.health_samples
-              .filter((s) => s.device_avail_ram_mb !== null)
-              .map((s): [number, number] => [s.t_ms, s.device_avail_ram_mb!]),
-          },
-        ]
-      : []),
-  ];
-
-  const computeSeries: Series[] = [
-    {
-      label: "CPU %",
-      color: "var(--teal)",
-      points: item.health_samples
-        .filter((s) => s.cpu_percent !== null)
-        .map((s): [number, number] => [s.t_ms, s.cpu_percent!]),
-    },
-    ...(item.health_samples.some((s) => s.gpu_percent !== null)
-      ? [
-          {
-            label: "GPU %",
-            color: "var(--purple)",
-            points: item.health_samples
-              .filter((s) => s.gpu_percent !== null)
-              .map((s): [number, number] => [s.t_ms, s.gpu_percent!]),
-          },
-        ]
-      : []),
-    ...(item.health_samples.some((s) => s.tpu_percent !== null)
-      ? [
-          {
-            label: "Pixel TPU %",
-            color: "var(--orange)",
-            points: item.health_samples
-              .filter((s) => s.tpu_percent !== null)
-              .map((s): [number, number] => [s.t_ms, s.tpu_percent!]),
-          },
-        ]
-      : []),
-  ];
-
-  const tempPowerSeries: Series[] = [
-    ...(item.health_samples.some((s) => s.battery_temp_c !== null)
-      ? [
-          {
-            label: "Battery °C",
-            color: "var(--warn)",
-            points: item.health_samples
-              .filter((s) => s.battery_temp_c !== null)
-              .map((s): [number, number] => [s.t_ms, s.battery_temp_c!]),
-          },
-        ]
-      : []),
-    ...(item.health_samples.some((s) => s.power_w !== null)
-      ? [
-          {
-            label: "Power (W × 10)",
-            color: "var(--err)",
-            points: item.health_samples
-              .filter((s) => s.power_w !== null)
-              .map((s): [number, number] => [s.t_ms, (s.power_w ?? 0) * 10]),
-          },
-        ]
-      : []),
-  ];
-
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
       <div
@@ -296,7 +413,9 @@ export function MultiTrackChart({ item, onOpenPerfetto }: MultiTrackChartProps) 
           {item.iteration})
         </span>
         <span className="mono">
-          {hoverMs !== null ? `Cursor: ${(hoverMs / 1000).toFixed(2)} s` : `Total: ${(maxT / 1000).toFixed(2)} s`}
+          {hoverMs !== null
+            ? `Cursor: ${(hoverMs / 1000).toFixed(2)} s`
+            : `Total: ${(maxT / 1000).toFixed(2)} s`}
         </span>
       </div>
 
@@ -304,10 +423,12 @@ export function MultiTrackChart({ item, onOpenPerfetto }: MultiTrackChartProps) 
         renderTrack("Per-Token Inter-Token Latency (ITL / TPOT Spikes)", "ms", itlMax, [
           { label: "ITL (ms)", color: "var(--orange)", points: itlPoints },
         ])}
+      {rollingTpsSeries.length > 0 &&
+        renderTrack("Rolling Decode Throughput", "t/s", rollingTpsMax, rollingTpsSeries, 96)}
       {item.health_samples.length > 0 && renderTrack("Memory Over Time", "MB", ramMax, memSeries)}
       {item.health_samples.length > 0 && renderTrack("Compute Utilization", "%", 100, computeSeries)}
       {tempPowerSeries.length > 0 &&
-        renderTrack("Thermal (°C) & Power (scaled ×10)", "", 75, tempPowerSeries, 96)}
+        renderTrack("Thermal (°C) & Power (scaled ×10)", "", tempPowerMax, tempPowerSeries, 96)}
 
       {item.trace && item.trace.phase_markers.length > 0 && (
         <div
@@ -327,7 +448,9 @@ export function MultiTrackChart({ item, onOpenPerfetto }: MultiTrackChartProps) 
               fontSize: 11.5,
             }}
           >
-            <strong>Perfetto Phase Slices ({item.trace.preset}) — click a slice to zoom in Perfetto UI</strong>
+            <strong>
+              Perfetto Phase Slices ({item.trace.preset}) — click a slice to open in Perfetto UI
+            </strong>
             {onOpenPerfetto && (
               <button
                 type="button"
@@ -338,10 +461,24 @@ export function MultiTrackChart({ item, onOpenPerfetto }: MultiTrackChartProps) 
               </button>
             )}
           </div>
-          <div style={{ position: "relative", height: 28, background: "var(--bg-elevated)", borderRadius: 6 }}>
+          <div
+            style={{
+              position: "relative",
+              height: 28,
+              background: "var(--bg-elevated)",
+              borderRadius: 6,
+              marginLeft: `${(padL / width) * 100}%`,
+              marginRight: `${(padR / width) * 100}%`,
+            }}
+          >
             {item.trace.phase_markers.map((pm) => {
-              const leftPct = Math.max(0, Math.min(98, (pm.start_ms / maxT) * 100));
-              const widthPct = Math.max(2, Math.min(100 - leftPct, ((pm.end_ms - pm.start_ms) / maxT) * 100));
+              const startMs = Number.isFinite(pm.start_ms) ? pm.start_ms : 0;
+              const endMs = Number.isFinite(pm.end_ms) ? Math.max(startMs, pm.end_ms) : startMs;
+              const leftPct = Math.max(0, Math.min(98, (startMs / maxT) * 100));
+              const widthPct = Math.max(
+                2,
+                Math.min(100 - leftPct, ((endMs - startMs) / maxT) * 100)
+              );
               const bg = pm.name.includes("load")
                 ? "var(--warn)"
                 : pm.name.includes("prefill")
@@ -349,16 +486,21 @@ export function MultiTrackChart({ item, onOpenPerfetto }: MultiTrackChartProps) 
                   : "var(--accent)";
               return (
                 <button
-                  key={`${pm.name}-${pm.start_ms}`}
+                  key={`${pm.name}-${startMs}`}
                   type="button"
-                  title={`${pm.name}: ${pm.start_ms.toFixed(0)}ms → ${pm.end_ms.toFixed(0)}ms (click to zoom in Perfetto)`}
-                  onClick={() =>
-                    onOpenPerfetto?.(
-                      item.trace!.id,
-                      1 + pm.start_ms / 1000,
-                      1 + pm.end_ms / 1000
-                    )
-                  }
+                  title={`${pm.name}: ${startMs.toFixed(0)}ms → ${endMs.toFixed(0)}ms (click to open in Perfetto)`}
+                  onClick={() => {
+                    if (!onOpenPerfetto) return;
+                    if (traceBaseSec !== null) {
+                      onOpenPerfetto(
+                        item.trace!.id,
+                        traceBaseSec + startMs / 1000,
+                        traceBaseSec + endMs / 1000
+                      );
+                    } else {
+                      onOpenPerfetto(item.trace!.id);
+                    }
+                  }}
                   style={{
                     position: "absolute",
                     left: `${leftPct}%`,
@@ -382,6 +524,20 @@ export function MultiTrackChart({ item, onOpenPerfetto }: MultiTrackChartProps) 
                 </button>
               );
             })}
+            {hoverMs !== null && (
+              <div
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  bottom: 0,
+                  left: `${Math.max(0, Math.min(100, (hoverMs / maxT) * 100))}%`,
+                  width: 1,
+                  background: "var(--accent)",
+                  pointerEvents: "none",
+                }}
+              />
+            )}
           </div>
         </div>
       )}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { profilerApi } from "../api/client";
 import type { ComparisonReport, RunRecord } from "../types/profiler";
 
@@ -7,29 +7,54 @@ interface CompareViewProps {
 }
 
 export function CompareView({ runs }: CompareViewProps) {
-  const completedRuns = runs.filter((r) => r.status === "complete" || r.status === "partial");
+  const completedRuns = useMemo(
+    () => runs.filter((r) => r.status === "complete" || r.status === "partial"),
+    [runs]
+  );
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [report, setReport] = useState<ComparisonReport | null>(null);
   const [paretoX, setParetoX] = useState<"peak_rss_mb" | "energy_mj_per_tok">("peak_rss_mb");
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    if (selectedIds.length === 0 && completedRuns.length >= 2) {
-      setSelectedIds(completedRuns.slice(0, Math.min(4, completedRuns.length)).map((r) => r.id));
-    }
-  }, [completedRuns.length]);
+    const validIds = new Set(completedRuns.map((r) => r.id));
+    setSelectedIds((prev) => {
+      const pruned = prev.filter((id) => validIds.has(id));
+      if (pruned.length > 0) {
+        return pruned.length === prev.length ? prev : pruned;
+      }
+      if (completedRuns.length >= 2) {
+        return completedRuns.slice(0, Math.min(4, completedRuns.length)).map((r) => r.id);
+      }
+      return [];
+    });
+  }, [completedRuns]);
+
+  const selectedKey = selectedIds.join(",");
 
   useEffect(() => {
     if (selectedIds.length < 2) {
       setReport(null);
+      setErr(null);
       return;
     }
+    const controller = new AbortController();
     setErr(null);
     profilerApi
-      .compare(selectedIds)
-      .then(setReport)
-      .catch((e) => setErr(String(e)));
-  }, [selectedIds.join(",")]);
+      .compare(selectedIds, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setReport(res);
+        }
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) {
+          setReport(null);
+          setErr(String(e));
+        }
+      });
+    return () => controller.abort();
+  }, [selectedKey]);
 
   const toggleRun = (id: string) => {
     setSelectedIds((prev) =>
@@ -37,7 +62,7 @@ export function CompareView({ runs }: CompareViewProps) {
     );
   };
 
-  const runById = new Map(runs.map((r) => [r.id, r]));
+  const runById = useMemo(() => new Map(runs.map((r) => [r.id, r])), [runs]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -121,7 +146,7 @@ export function CompareView({ runs }: CompareViewProps) {
                       </th>
                       {report.run_ids.map((rid) => (
                         <td key={rid} className="mono">
-                          {row.values[rid]}
+                          {row.values[rid] ?? "—"}
                         </td>
                       ))}
                     </tr>
@@ -151,16 +176,22 @@ export function CompareView({ runs }: CompareViewProps) {
                 </thead>
                 <tbody>
                   {Object.keys(report.metric_table).map((metric) => {
-                    const baseMean = report.metric_table[metric][report.baseline_run_id]?.mean;
+                    const baseMean = report.metric_table[metric]?.[report.baseline_run_id]?.mean;
                     return (
                       <tr key={metric}>
                         <th scope="row" className="mono">
                           {metric}
                         </th>
-                        <td className="num">{baseMean !== undefined ? baseMean.toFixed(2) : "—"}</td>
+                        <td className="num">
+                          {typeof baseMean === "number" && Number.isFinite(baseMean)
+                            ? baseMean.toFixed(2)
+                            : "—"}
+                        </td>
                         {report.run_ids.slice(1).map((rid) => {
                           const d = report.deltas_vs_baseline[rid]?.find((x) => x.metric === metric);
-                          if (!d || d.candidate_mean === null) {
+                          const candMean =
+                            d?.candidate_mean ?? report.metric_table[metric]?.[rid]?.mean ?? null;
+                          if (candMean === null || !Number.isFinite(candMean)) {
                             return (
                               <td key={rid} className="num">
                                 —
@@ -168,27 +199,46 @@ export function CompareView({ runs }: CompareViewProps) {
                             );
                           }
                           const cls =
-                            d.verdict === "improved"
+                            d?.verdict === "improved"
                               ? "ok"
-                              : d.verdict === "regressed"
+                              : d?.verdict === "regressed"
                                 ? "err"
                                 : "";
                           return (
                             <td key={rid} className="num">
-                              <div>{d.candidate_mean.toFixed(2)}</div>
-                              <div style={{ fontSize: 11 }}>
-                                <span className={`badge ${cls}`}>
-                                  {d.delta_pct !== null
-                                    ? `${d.delta_pct >= 0 ? "+" : ""}${d.delta_pct.toFixed(1)}%`
-                                    : "—"}{" "}
-                                  ({d.ratio !== null ? `${d.ratio.toFixed(2)}×` : "—"})
-                                </span>
-                                {d.p_value !== null && (
-                                  <span style={{ marginInlineStart: 4, color: "var(--text-muted)" }}>
-                                    p={d.p_value.toFixed(3)}
+                              <div>{candMean.toFixed(2)}</div>
+                              {d && (d.delta_pct !== null || d.p_value !== null) && (
+                                <div style={{ fontSize: 11 }}>
+                                  <span
+                                    className={`badge ${cls}`}
+                                    style={
+                                      d.p_value !== null && !d.significant
+                                        ? { opacity: 0.7 }
+                                        : undefined
+                                    }
+                                  >
+                                    {d.delta_pct !== null
+                                      ? `${d.delta_pct >= 0 ? "+" : ""}${d.delta_pct.toFixed(1)}%`
+                                      : "—"}{" "}
+                                    ({d.ratio !== null ? `${d.ratio.toFixed(2)}×` : "—"})
+                                    {d.significant ? " *" : ""}
                                   </span>
-                                )}
-                              </div>
+                                  {d.p_value !== null && (
+                                    <span
+                                      style={{
+                                        marginInlineStart: 4,
+                                        color: d.significant
+                                          ? "var(--text-primary)"
+                                          : "var(--text-muted)",
+                                        fontWeight: d.significant ? 600 : 400,
+                                      }}
+                                    >
+                                      p={d.p_value.toFixed(3)}
+                                      {d.significant ? " (sig)" : " (ns)"}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             </td>
                           );
                         })}
@@ -236,44 +286,83 @@ function ParetoChart({
   points: ComparisonReport["pareto_points"];
   xKey: "peak_rss_mb" | "energy_mj_per_tok";
 }) {
-  const valid = points.filter((p) => p.tokens_per_second !== null && p[xKey] !== null);
+  const valid = points.filter(
+    (p) =>
+      typeof p.tokens_per_second === "number" &&
+      Number.isFinite(p.tokens_per_second) &&
+      typeof p[xKey] === "number" &&
+      Number.isFinite(p[xKey]!)
+  );
   if (valid.length === 0) {
     return <div style={{ color: "var(--text-muted)" }}>Insufficient points for Pareto plot.</div>;
   }
   const w = 740;
-  const h = 230;
+  const h = 240;
   const padL = 56;
-  const padB = 34;
+  const padB = 42;
   const padT = 16;
   const padR = 24;
-  const maxX = Math.max(...valid.map((p) => p[xKey]!)) * 1.15;
-  const maxY = Math.max(...valid.map((p) => p.tokens_per_second!)) * 1.15;
+  let rawMaxX = 0;
+  let rawMaxY = 0;
+  for (const p of valid) {
+    if (p[xKey]! > rawMaxX) rawMaxX = p[xKey]!;
+    if (p.tokens_per_second! > rawMaxY) rawMaxY = p.tokens_per_second!;
+  }
+  const maxX = Math.max(1e-6, rawMaxX * 1.15);
+  const maxY = Math.max(1e-6, rawMaxY * 1.15);
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
   const palette = ["var(--accent)", "var(--purple)", "var(--ok)", "var(--orange)", "var(--teal)"];
 
   return (
     <svg viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: "auto", display: "block" }}>
       {[0, 0.5, 1].map((f) => {
-        const y = padT + (h - padT - padB) * (1 - f);
+        const y = padT + plotH * (1 - f);
         return (
-          <g key={f}>
+          <g key={`y-${f}`}>
             <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
             <text x={padL - 8} y={y + 4} textAnchor="end" fontSize="10.5" fill="var(--text-muted)" className="mono">
-              {(maxY * f).toFixed(0)} tok/s
+              {(maxY * f).toFixed(rawMaxY < 10 ? 1 : 0)} tok/s
             </text>
           </g>
         );
       })}
-      <text x={(padL + w - padR) / 2} y={h - 6} textAnchor="middle" fontSize="11" fill="var(--text-muted)">
-        {xKey === "peak_rss_mb" ? "Peak RSS Memory (MB) — Lower is better ←" : "Energy per Token (mJ/tok) — Lower is better ←"}
+      {[0, 0.5, 1].map((f) => {
+        const x = padL + plotW * f;
+        return (
+          <text
+            key={`x-${f}`}
+            x={x}
+            y={padT + plotH + 14}
+            textAnchor={f === 0 ? "start" : f === 1 ? "end" : "middle"}
+            fontSize="10"
+            fill="var(--text-muted)"
+            className="mono"
+          >
+            {(maxX * f).toFixed(0)}
+          </text>
+        );
+      })}
+      <text x={padL + plotW / 2} y={h - 6} textAnchor="middle" fontSize="11" fill="var(--text-muted)">
+        {xKey === "peak_rss_mb"
+          ? "Peak RSS Memory (MB) — Lower is better ←"
+          : "Energy per Token (mJ/tok) — Lower is better ←"}
       </text>
       {valid.map((p, idx) => {
-        const cx = padL + (p[xKey]! / maxX) * (w - padL - padR);
-        const cy = padT + (1 - p.tokens_per_second! / maxY) * (h - padT - padB);
+        const cx = padL + Math.max(0, Math.min(1, p[xKey]! / maxX)) * plotW;
+        const cy = padT + (1 - Math.max(0, Math.min(1, p.tokens_per_second! / maxY))) * plotH;
         const col = palette[idx % palette.length];
+        const anchorEnd = cx > padL + plotW * 0.62;
         return (
           <g key={p.run_id}>
             <circle cx={cx} cy={cy} r={6.5} fill={col} stroke="var(--bg-surface)" strokeWidth={2} />
-            <text x={cx + 9} y={cy + 4} fontSize="11" fill="var(--text-primary)">
+            <text
+              x={anchorEnd ? cx - 9 : cx + 9}
+              y={cy + 4}
+              textAnchor={anchorEnd ? "end" : "start"}
+              fontSize="11"
+              fill="var(--text-primary)"
+            >
               {p.device} · {p.harness_mode}/{p.backend} ({p.tokens_per_second?.toFixed(1)} tok/s)
             </text>
           </g>
