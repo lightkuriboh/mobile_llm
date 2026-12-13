@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
 
 from ..models import HealthSample
 from ..transport.base import DeviceTransport
+
+logger = logging.getLogger(__name__)
 
 
 class HealthCollector:
@@ -34,12 +37,14 @@ class HealthCollector:
         self._t0 = 0.0
 
     async def start(self) -> None:
+        self.transport.reset_cpu_baseline(self.serial)
         self._t0 = time.monotonic()
         self._stop.clear()
         self.samples.clear()
         self._task = asyncio.create_task(self._loop())
 
     async def _loop(self) -> None:
+        tick = 0
         while not self._stop.is_set() and len(self.samples) < self.max_samples:
             t_ms = int((time.monotonic() - self._t0) * 1000.0)
             try:
@@ -49,10 +54,24 @@ class HealthCollector:
                 self.samples.append(sample)
                 if self.on_sample is not None:
                     await self.on_sample(sample)
+            except asyncio.CancelledError:
+                raise
             except Exception:
-                pass
+                logger.warning(
+                    "HealthCollector sample failed on %s (t=%dms)",
+                    self.serial,
+                    t_ms,
+                    exc_info=True,
+                )
+            tick += 1
+            next_due = self._t0 + tick * self.interval_s
+            remaining = next_due - time.monotonic()
+            if remaining <= 0.0:
+                # Skip overdue ticks without spinning tightly.
+                tick = int((time.monotonic() - self._t0) / self.interval_s) + 1
+                remaining = max(0.01, (self._t0 + tick * self.interval_s) - time.monotonic())
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self.interval_s)
+                await asyncio.wait_for(self._stop.wait(), timeout=remaining)
             except TimeoutError:
                 continue
 
@@ -63,4 +82,7 @@ class HealthCollector:
                 await asyncio.wait_for(self._task, timeout=3.0)
             except TimeoutError:
                 self._task.cancel()
+                await asyncio.gather(self._task, return_exceptions=True)
+            finally:
+                self._task = None
         return list(self.samples)

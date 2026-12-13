@@ -106,7 +106,15 @@ def validate_exact_match(output_text: str, expected: str) -> EvaluationScore:
 
 
 def validate_regex(output_text: str, pattern: str) -> EvaluationScore:
-    ok = re.search(pattern, output_text, re.IGNORECASE | re.MULTILINE) is not None
+    try:
+        ok = re.search(pattern, output_text, re.IGNORECASE | re.MULTILINE) is not None
+    except re.error as exc:
+        return EvaluationScore(
+            metric_name="regex",
+            passed=False,
+            score=0.0,
+            detail=f"Invalid regex '{pattern}': {exc}",
+        )
     return EvaluationScore(
         metric_name="regex",
         passed=ok,

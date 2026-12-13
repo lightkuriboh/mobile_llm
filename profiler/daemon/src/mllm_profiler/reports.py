@@ -4,12 +4,25 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import zipfile
 from pathlib import Path
 from typing import Any
 
 from .models import ComparisonReport, RunRecord
 from .stats import compare_metric_lists
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_csv_cell(value: Any) -> Any:
+    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+        return f"'{value}"
+    return value
+
+
+def _md_cell(value: str) -> str:
+    return value.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 COMPARE_METRICS = [
     "tokens_per_second",
@@ -33,21 +46,21 @@ def export_run_markdown(run: RunRecord) -> str:
     sw = run.software_snapshot
     cfg = run.config
     lines = [
-        f"# Run Report — {run.cell_label}",
+        f"# Run Report — {_md_cell(run.cell_label)}",
         "",
         "## Provenance Snapshot",
         "",
         "| Field | Value |",
         "| --- | --- |",
-        f"| **Run ID / Status** | `{run.id}` · **{run.status.upper()}** |",
-        f"| **Device** | {dev.model} (`{dev.serial}`, {dev.transport}) · SoC: {dev.soc} |",
-        f"| **CPU / GPU / NPU** | {dev.cpu_cores} cores ({', '.join(dev.cpu_isa) or 'arm64'}) · {dev.gpu_renderer} (Vulkan {dev.vulkan_version}) · NPU: {dev.npu_info} |",
+        f"| **Run ID / Status** | `{_md_cell(run.id)}` · **{run.status.upper()}** |",
+        f"| **Device** | {_md_cell(dev.model)} (`{_md_cell(dev.serial)}`, {dev.transport}) · SoC: {_md_cell(dev.soc)} |",
+        f"| **CPU / GPU / NPU** | {dev.cpu_cores} cores ({_md_cell(', '.join(dev.cpu_isa) or 'arm64')}) · {_md_cell(dev.gpu_renderer)} (Vulkan {_md_cell(dev.vulkan_version)}) · NPU: {_md_cell(dev.npu_info)} |",
         f"| **Memory** | {dev.total_ram_mb:.0f} MB total ({dev.avail_ram_mb:.0f} MB avail at start) |",
-        f"| **OS & Kernel** | {sw.os_version} (API {sw.sdk_int}) · Kernel `{sw.kernel_version}` · SELinux: {sw.selinux_mode} |",
+        f"| **OS & Kernel** | {_md_cell(sw.os_version)} (API {sw.sdk_int}) · Kernel `{_md_cell(sw.kernel_version)}` · SELinux: {_md_cell(sw.selinux_mode)} |",
         f"| **Harness Mode** | `{cfg.harness.mode}` (`{cfg.engine}` · requested `{cfg.backend.upper()}` → actual `{(run.actual_backend or cfg.backend).upper()}`) |",
-        f"| **Model** | {run.model_artifact.label} (`{run.model_artifact.format}` · `{run.model_artifact.quant}` · SHA-256 `{run.model_artifact.sha256[:12] or 'custom'}`) |",
+        f"| **Model** | {_md_cell(run.model_artifact.label)} (`{run.model_artifact.format}` · `{_md_cell(run.model_artifact.quant)}` · SHA-256 `{run.model_artifact.sha256[:12] or 'custom'}`) |",
         f"| **Config** | ctx={cfg.context_window}, out={cfg.max_output_tokens}, threads={cfg.threads or 'auto'}, kv={cfg.kv_cache_type}, flash_attn={cfg.flash_attention}, spec={cfg.speculative_mode}, perfetto={cfg.perfetto.preset} |",
-        f"| **Dataset** | {run.dataset_name} (`{run.dataset_sha256[:12]}`) · Validation Pass: {f'{run.validation_pass_rate_pct:.1f}%' if run.validation_pass_rate_pct is not None else 'N/A'} |",
+        f"| **Dataset** | {_md_cell(run.dataset_name)} (`{run.dataset_sha256[:12]}`) · Validation Pass: {f'{run.validation_pass_rate_pct:.1f}%' if run.validation_pass_rate_pct is not None else 'N/A'} |",
         "",
     ]
     if run.drift_warnings:
@@ -95,14 +108,21 @@ def export_run_csv(run: RunRecord) -> str:
             "prefill_tps",
             "ttft_ms",
             "engine_ttft_ms",
+            "decode_ms",
             "tokens_per_second",
+            "itl_mean_ms",
             "itl_p50_ms",
             "itl_p95_ms",
             "itl_p99_ms",
             "input_tokens",
             "cached_prompt_tokens",
+            "kv_hit_pct",
             "output_tokens",
+            "speculative_mode",
+            "draft_tokens",
+            "accepted_draft_tokens",
             "acceptance_rate_pct",
+            "lora_id",
             "peak_rss_mb",
             "peak_pss_mb",
             "peak_temp_c",
@@ -114,45 +134,51 @@ def export_run_csv(run: RunRecord) -> str:
     )
     for it in run.items:
         m = it.metrics
-        writer.writerow(
-            [
-                run.id,
-                run.device_snapshot.serial,
-                run.device_snapshot.model,
-                run.device_snapshot.soc,
-                run.model_artifact.id,
-                run.config.engine,
-                run.config.harness.mode,
-                run.config.backend,
-                m.backend,
-                it.dataset_item_id,
-                it.turn_index,
-                it.iteration,
-                it.is_warmup,
-                it.status,
-                m.elapsed_ms,
-                m.load_ms,
-                m.prefill_ms,
-                m.prefill_tps,
-                m.ttft_ms,
-                m.engine_ttft_ms,
-                m.tokens_per_second,
-                m.itl_p50_ms,
-                m.itl_p95_ms,
-                m.itl_p99_ms,
-                m.input_tokens,
-                m.cached_prompt_tokens,
-                m.output_tokens,
-                m.acceptance_rate_pct,
-                m.peak_rss_mb,
-                m.peak_pss_mb,
-                m.peak_temp_c,
-                m.thermal_status,
-                m.avg_power_w,
-                m.energy_mj_per_tok,
-                it.trace.id if it.trace else "",
-            ]
-        )
+        row = [
+            run.id,
+            run.device_snapshot.serial,
+            run.device_snapshot.model,
+            run.device_snapshot.soc,
+            run.model_artifact.id,
+            run.config.engine,
+            run.config.harness.mode,
+            run.config.backend,
+            m.backend,
+            it.dataset_item_id,
+            it.turn_index,
+            it.iteration,
+            it.is_warmup,
+            it.status,
+            m.elapsed_ms,
+            m.load_ms,
+            m.prefill_ms,
+            m.prefill_tps,
+            m.ttft_ms,
+            m.engine_ttft_ms,
+            m.decode_ms,
+            m.tokens_per_second,
+            m.itl_mean_ms,
+            m.itl_p50_ms,
+            m.itl_p95_ms,
+            m.itl_p99_ms,
+            m.input_tokens,
+            m.cached_prompt_tokens,
+            m.kv_hit_pct,
+            m.output_tokens,
+            m.speculative_mode,
+            m.draft_tokens,
+            m.accepted_draft_tokens,
+            m.acceptance_rate_pct,
+            m.lora_id,
+            m.peak_rss_mb,
+            m.peak_pss_mb,
+            m.peak_temp_c,
+            m.thermal_status,
+            m.avg_power_w,
+            m.energy_mj_per_tok,
+            it.trace.id if it.trace else "",
+        ]
+        writer.writerow([_safe_csv_cell(c) for c in row])
     return buf.getvalue()
 
 
@@ -178,7 +204,9 @@ def _extract_item_metric(run: RunRecord, metric: str) -> list[float]:
             continue
         v = getattr(it.metrics, metric, None)
         if v is not None:
-            vals.append(float(v))
+            fv = float(v)
+            if math.isfinite(fv):
+                vals.append(fv)
     return vals
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import struct
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from .db import ProfilerStore
 from .models import DatasetItem, DatasetRecord, ModelArtifact
 from .transport.base import DeviceTransport
 from .transport.mock import MockTransport
+
+logger = logging.getLogger(__name__)
 
 # Mirrors Pocket Chat's catalog (`lib/data/catalog.dart`) so profiles work seamlessly.
 BUILTIN_MODELS: list[ModelArtifact] = [
@@ -46,6 +49,21 @@ BUILTIN_MODELS: list[ModelArtifact] = [
         supports_lora=True,
     ),
     ModelArtifact(
+        id="e2bQ8",
+        label="Gemma 4 E2B · Q8_K_P",
+        family="gemma4",
+        format="gguf",
+        engine="llama_cpp",
+        quant="Q8_K_P",
+        params_b=2.3,
+        bytes=5_036_057_536,
+        sha256="dfee358c38cc41419dd538d9afe2e22245738c752a2e6b5adb9a6654cf30d67b",
+        projector_name="mmproj-Gemma-4-E2B-Uncensored-HauhauCS-Aggressive-f16.gguf",
+        projector_bytes=985_570_240,
+        supports_gpu=True,
+        supports_lora=True,
+    ),
+    ModelArtifact(
         id="e2bLite",
         label="Gemma 4 E2B-IT · LiteRT",
         family="gemma4",
@@ -61,6 +79,21 @@ BUILTIN_MODELS: list[ModelArtifact] = [
         supports_lora=True,
         embedded_vision=True,
         embedded_audio=True,
+    ),
+    ModelArtifact(
+        id="e4bQ2",
+        label="Gemma 4 E4B · Q2_K_P",
+        family="gemma4",
+        format="gguf",
+        engine="llama_cpp",
+        quant="Q2_K_P",
+        params_b=4.5,
+        bytes=4_431_882_208,
+        sha256="1292d4767733de9e182a9bfd274d371103f0695cc0ca1f5f6678e5a855942d42",
+        projector_name="mmproj-Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-f16.gguf",
+        projector_bytes=990_288_832,
+        supports_gpu=True,
+        supports_lora=True,
     ),
     ModelArtifact(
         id="e4bQ4",
@@ -160,10 +193,36 @@ BUILTIN_MODELS: list[ModelArtifact] = [
         quant="INT4",
         params_b=0.5,
         bytes=877_989_556,
-        supports_gpu=True,
+        supports_gpu=False,
+        supports_lora=False,
+    ),
+    ModelArtifact(
+        id="phi4_mini_onnx",
+        label="Phi-4 Mini · ONNX INT4",
+        family="phi",
+        format="onnx",
+        engine="onnx",
+        quant="INT4",
+        params_b=3.8,
+        bytes=4_930_563_630,
+        supports_gpu=False,
         supports_lora=False,
     ),
 ]
+
+
+def resolve_bundled_dir(name: str) -> Path | None:
+    """Locate bundled profiler directories (`datasets`, `examples`) across dev & installed layouts."""
+    here = Path(__file__).resolve()
+    candidates = [
+        *(parent / name for parent in here.parents[:5]),
+        Path.cwd() / name,
+        Path.cwd() / "profiler" / name,
+    ]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -181,7 +240,11 @@ def inspect_gguf_header(path: Path) -> dict[str, str | int]:
         magic = fh.read(4)
         if magic != b"GGUF":
             return info
-        version, tensor_count, kv_count = struct.unpack("<IQQ", fh.read(20))
+        hdr = fh.read(20)
+        if len(hdr) < 20:
+            logger.warning("Truncated GGUF header in %s (%d bytes)", path, len(hdr))
+            return info
+        version, tensor_count, kv_count = struct.unpack("<IQQ", hdr)
         info["gguf_version"] = version
         info["tensor_count"] = tensor_count
         info["kv_count"] = kv_count
@@ -223,15 +286,15 @@ def seed_defaults(store: ProfilerStore, datasets_dir: Path | None = None) -> Non
             store.upsert_model(m)
 
     if datasets_dir is None:
-        # Resolve profiler/datasets relative to this file
-        candidate = Path(__file__).resolve().parents[3] / "datasets"
-        if candidate.is_dir():
-            datasets_dir = candidate
+        datasets_dir = resolve_bundled_dir("datasets")
     if datasets_dir and datasets_dir.is_dir():
         existing_ds = {d.id for d in store.list_datasets()}
         for file in sorted(datasets_dir.glob("*.jsonl")):
             if file.stem not in existing_ds:
-                store.upsert_dataset(load_jsonl_dataset(file))
+                try:
+                    store.upsert_dataset(load_jsonl_dataset(file))
+                except Exception:
+                    logger.warning("Failed seeding starter dataset %s", file, exc_info=True)
 
 
 class ArtifactSyncManager:
@@ -252,15 +315,17 @@ class ArtifactSyncManager:
         if not model.local_path:
             return {"status": "assume_installed_on_device", "remote_path": ""}
         local_file = Path(model.local_path)
-        if not local_file.exists():
+        if not local_file.is_file():
+            logger.warning("Local model file not found for %s: %s", model.id, local_file)
             return {"status": "local_missing_assume_device", "remote_path": ""}
 
         remote_path = f"{remote_dir}/{local_file.name}"
-        expected_sha = model.sha256 or compute_file_sha256(local_file)
+        expected_sha = model.sha256 or await asyncio.to_thread(compute_file_sha256, local_file)
         remote_sha = await transport.remote_sha256(serial, remote_path)
         if remote_sha and remote_sha == expected_sha.lower():
             return {"status": "cached", "remote_path": remote_path}
 
         async with self._sem:
+            logger.info("Pushing %s to %s:%s", local_file.name, serial, remote_path)
             await transport.push_file(serial, local_file, remote_path)
         return {"status": "pushed", "remote_path": remote_path}

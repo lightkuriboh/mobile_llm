@@ -173,13 +173,13 @@ class HarnessConfig(BaseModel):
 
 
 class ExecutionPolicy(BaseModel):
-    warmups: int = 0
-    repeats: int = 1
+    warmups: int = Field(default=0, ge=0, le=100)
+    repeats: int = Field(default=1, ge=1, le=500)
     reset_mode: Literal[
         "keep_resident", "reset_kv_session", "cold_model_reload", "restart_process"
     ] = "reset_kv_session"
-    timeout_sec: int = 180
-    max_retries: int = 1
+    timeout_sec: int = Field(default=180, ge=5, le=3600)
+    max_retries: int = Field(default=1, ge=0, le=10)
 
 
 class PerfettoConfig(BaseModel):
@@ -188,8 +188,8 @@ class PerfettoConfig(BaseModel):
         "all", "representative_only", "first_and_anomalies", "anomalies_only"
     ] = "first_and_anomalies"
     custom_pbtx_path: str | None = None
-    anomaly_ttft_ms: float = 5000.0
-    anomaly_itl_p99_ms: float = 250.0
+    anomaly_ttft_ms: float = Field(default=5000.0, gt=0.0)
+    anomaly_itl_p99_ms: float = Field(default=250.0, gt=0.0)
 
 
 class RunConfig(BaseModel):
@@ -199,42 +199,42 @@ class RunConfig(BaseModel):
     harness: HarnessConfig = Field(default_factory=HarnessConfig)
     engine: Literal["llama_cpp", "litert_lm", "onnx", "executorch"] = "llama_cpp"
     backend: Literal["cpu", "gpu", "vulkan", "opencl", "npu", "xnnpack", "metal"] = "cpu"
-    context_window: int = 2048
-    max_output_tokens: int = 128
-    threads: int = 0
-    batch_size: int = 0
+    context_window: int = Field(default=2048, ge=256, le=131072)
+    max_output_tokens: int = Field(default=128, ge=1, le=32768)
+    threads: int = Field(default=0, ge=0, le=128)
+    batch_size: int = Field(default=0, ge=0, le=8192)
     kv_cache_type: Literal["f16", "q8_0", "q4_0"] = "f16"
     flash_attention: bool = True
-    temperature: float = 0.0
-    top_p: float = 0.95
-    top_k: int = 64
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    top_p: float = Field(default=0.95, gt=0.0, le=1.0)
+    top_k: int = Field(default=64, ge=0, le=1000)
     seed: int | None = 42
-    dry_multiplier: float = 0.0
+    dry_multiplier: float = Field(default=0.0, ge=0.0, le=2.0)
     enable_thinking: bool = False
     json_mode: bool = False
     speculative_mode: Literal["off", "on", "mtp", "ngram", "draft"] = "off"
     draft_model: str | None = None
-    draft_max: int = 5
+    draft_max: int = Field(default=5, ge=1, le=32)
     lora_id: str | None = None
-    lora_scale: float = 1.0
+    lora_scale: float = Field(default=1.0, ge=0.0, le=2.0)
     extra_loras: dict[str, float] = Field(default_factory=dict)
     system_prompt: str = "Answer clearly and concisely."
-    sample_interval_ms: int = 250
+    sample_interval_ms: int = Field(default=250, ge=50, le=10000)
     execution: ExecutionPolicy = Field(default_factory=ExecutionPolicy)
     perfetto: PerfettoConfig = Field(default_factory=PerfettoConfig)
 
 
 class ThermalPolicy(BaseModel):
     cooldown_between_runs: bool = True
-    target_battery_temp_c: float = 34.0
+    target_battery_temp_c: float = Field(default=34.0, ge=15.0, le=60.0)
     require_thermal_status: str = "NONE"
-    max_cooldown_sec: int = 300
+    max_cooldown_sec: int = Field(default=300, ge=0, le=3600)
 
 
 class HygienePolicy(BaseModel):
     airplane_mode: bool = False
-    screen_brightness: int | None = None
-    min_battery_pct: int = 20
+    screen_brightness: int | None = Field(default=None, ge=0, le=255)
+    min_battery_pct: int = Field(default=20, ge=0, le=100)
     prefer_wireless_adb: bool = False
 
 

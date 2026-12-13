@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
+import shlex
 import shutil
 from pathlib import Path
 from typing import Any
@@ -11,6 +14,14 @@ from typing import Any
 from ..models import PerfettoConfig, PerfettoTraceRecord, new_id
 from ..transport.base import DeviceTransport
 from ..transport.mock import MockTransport
+
+logger = logging.getLogger(__name__)
+_SAFE_PBTX_IDENT = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def _sanitize_pbtx_pkg(package_id: str) -> str:
+    cleaned = _SAFE_PBTX_IDENT.sub("", package_id)
+    return cleaned or "dev.localchat.mobile_llm_app"
 
 
 def build_pbtx_config(
@@ -22,6 +33,7 @@ def build_pbtx_config(
     if preset == "off":
         return ""
 
+    safe_pkg = _sanitize_pbtx_pkg(package_id)
     base_ftrace = [
         'ftrace_events: "sched/sched_switch"',
         'ftrace_events: "sched/sched_waking"',
@@ -35,7 +47,7 @@ def build_pbtx_config(
         'atrace_categories: "freq"',
         'atrace_categories: "memory"',
         'atrace_categories: "gfx"',
-        f'atrace_apps: "{package_id}"',
+        f'atrace_apps: "{safe_pkg}"',
     ]
     ftrace_block = "\n      ".join(base_ftrace)
 
@@ -45,6 +57,7 @@ def build_pbtx_config(
 data_sources: {
   config {
     name: "android.power"
+    target_buffer: 1
     android_power_config {
       battery_poll_ms: 250
       battery_counters: BATTERY_COUNTER_CAPACITY_PERCENT
@@ -60,9 +73,10 @@ data_sources: {
 data_sources: {{
   config {{
     name: "android.heapprofd"
+    target_buffer: 1
     heapprofd_config {{
       sampling_interval_bytes: 65536
-      process_cmdline: "{package_id}"
+      process_cmdline: "{safe_pkg}"
       continuous_dump_config {{
         dump_phase_ms: 0
         dump_interval_ms: 2000
@@ -114,6 +128,7 @@ data_sources: {{
 data_sources: {{
   config {{
     name: "android.gpu.memory"
+    target_buffer: 1
   }}
 }}
 {extra_sources}"""
@@ -190,9 +205,9 @@ def generate_synthetic_perfetto_trace(
 
     # 3. Optional metadata note packet for rails
     if power_rails:
-        note = json.dumps({"power_rails": power_rails}).encode("utf-8")
+        note_str = json.dumps({"power_rails": power_rails})[:40]
         td2 = _pb_field_varint(1, track_uuid + 1) + _pb_field_bytes(
-            2, b"ODPM Power Rails (" + note[:40] + b")"
+            2, b"ODPM Power Rails (" + note_str.encode("utf-8") + b")"
         )
         packets.append(_pb_field_bytes(1, _pb_field_varint(10, seq_id) + _pb_field_bytes(60, td2)))
 
@@ -247,16 +262,21 @@ class PerfettoManager:
         serial: str,
         config: PerfettoConfig,
         package_id: str,
+        duration_ms: int = 180_000,
     ) -> dict[str, Any]:
         trace_id = new_id("trc")
         if isinstance(transport, MockTransport):
             return {"trace_id": trace_id, "mock": True, "preset": config.preset}
 
-        pbtx = (
-            Path(config.custom_pbtx_path).read_text(encoding="utf-8")
-            if config.custom_pbtx_path and Path(config.custom_pbtx_path).exists()
-            else build_pbtx_config(config.preset, package_id=package_id)
-        )
+        if config.custom_pbtx_path:
+            custom_path = Path(config.custom_pbtx_path).expanduser().resolve()
+            if not custom_path.is_file() or custom_path.suffix.lower() not in (".pbtx", ".txt", ".cfg"):
+                raise ValueError(f"Invalid custom_pbtx_path: {config.custom_pbtx_path}")
+            pbtx = custom_path.read_text(encoding="utf-8")
+        else:
+            pbtx = build_pbtx_config(
+                config.preset, package_id=package_id, duration_ms=max(10_000, duration_ms)
+            )
         local_pbtx = self.traces_dir / f"{trace_id}.pbtx"
         local_pbtx.write_text(pbtx, encoding="utf-8")
         remote_pbtx = f"/data/local/tmp/mllm_profiler/{trace_id}.pbtx"
@@ -264,14 +284,14 @@ class PerfettoManager:
         await transport.push_file(serial, local_pbtx, remote_pbtx)
         local_pbtx.unlink(missing_ok=True)
 
-        # Launch perfetto detached and capture its PID
+        # Launch perfetto detached with closed stdin and capture its PID
         _, pid_out, _ = await transport.shell(
             serial,
-            f"nohup perfetto --txt -c '{remote_pbtx}' -o '{remote_out}' "
-            f">/dev/null 2>&1 & echo $!",
+            f"nohup perfetto --txt -c {shlex.quote(remote_pbtx)} -o {shlex.quote(remote_out)} "
+            f"</dev/null >/dev/null 2>&1 & echo $!",
             timeout_sec=10.0,
         )
-        pid = pid_out.strip().splitlines()[-1] if pid_out.strip() else ""
+        pid = pid_out.strip().splitlines()[-1].strip() if pid_out.strip() else ""
         return {
             "trace_id": trace_id,
             "mock": False,
@@ -313,25 +333,30 @@ class PerfettoManager:
 
         pid = handle.get("pid", "")
         if pid.isdigit():
-            await transport.shell(serial, f"kill -INT {pid} 2>/dev/null || true", timeout_sec=5.0)
-            await asyncio.sleep(0.8)
+            # Send SIGINT and poll until perfetto flushes its buffers and exits (up to ~4.5s)
+            await transport.shell(
+                serial,
+                f"kill -INT {pid} 2>/dev/null || true; "
+                f"i=0; while kill -0 {pid} 2>/dev/null && [ $i -lt 30 ]; do sleep 0.15; i=$((i+1)); done",
+                timeout_sec=10.0,
+            )
 
         remote_out = handle["remote_out"]
         remote_pbtx = handle["remote_pbtx"]
+        rm_cmd = f"rm -f {shlex.quote(remote_out)} {shlex.quote(remote_pbtx)}"
         if not retain:
-            await transport.shell(
-                serial, f"rm -f '{remote_out}' '{remote_pbtx}'", timeout_sec=5.0
-            )
+            await transport.shell(serial, rm_cmd, timeout_sec=5.0)
             return None
 
         try:
             await transport.pull_file(serial, remote_out, local_trace)
         except Exception:
+            logger.warning(
+                "Failed pulling Perfetto trace %s from %s", remote_out, serial, exc_info=True
+            )
             return None
         finally:
-            await transport.shell(
-                serial, f"rm -f '{remote_out}' '{remote_pbtx}'", timeout_sec=5.0
-            )
+            await transport.shell(serial, rm_cmd, timeout_sec=5.0)
 
         sql_metrics = await self._extract_sql_metrics(local_trace)
         size = local_trace.stat().st_size if local_trace.exists() else 0
@@ -368,5 +393,23 @@ class PerfettoManager:
                 "processor": "trace_processor_shell",
                 "slice_summary": out_b.decode("utf-8", errors="replace").strip(),
             }
-        except Exception:
+        except TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.communicate()
+            logger.warning("trace_processor_shell timed out on %s", trace_path)
             return {"processor": "trace_processor_shell", "slice_summary": ""}
+        except BaseException:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            if isinstance(asyncio.current_task(), asyncio.Task):
+                logger.warning("trace_processor_shell failed on %s", trace_path, exc_info=True)
+            raise

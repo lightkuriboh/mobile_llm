@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
+from collections import defaultdict
 from pathlib import Path
 
 from .models import (
@@ -16,6 +18,8 @@ from .models import (
     PerfettoTraceRecord,
     RunRecord,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def default_home_dir() -> Path:
@@ -45,6 +49,7 @@ class ProfilerStore:
         with self._lock, self._conn:
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.execute("PRAGMA busy_timeout = 10000")
             self._conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS models (
@@ -94,11 +99,12 @@ class ProfilerStore:
                 CREATE INDEX IF NOT EXISTS idx_items_run ON items(run_id, seq ASC);
                 CREATE TABLE IF NOT EXISTS traces (
                     id TEXT PRIMARY KEY,
-                    run_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
                     item_id TEXT NOT NULL,
                     file_path TEXT NOT NULL,
                     payload TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_traces_run ON traces(run_id);
                 """
             )
 
@@ -294,9 +300,19 @@ class ProfilerStore:
                     "SELECT payload FROM runs ORDER BY started_at DESC"
                 ).fetchall()
             runs = [RunRecord.model_validate_json(r["payload"]) for r in rows]
-            if include_items:
+            if include_items and runs:
+                ids = [r.id for r in runs]
+                placeholders = ",".join("?" for _ in ids)
+                item_rows = self._conn.execute(
+                    f"SELECT run_id, payload FROM items WHERE run_id IN ({placeholders}) "
+                    "ORDER BY run_id ASC, seq ASC",
+                    ids,
+                ).fetchall()
+                by_run: dict[str, list[ItemExecution]] = defaultdict(list)
+                for ir in item_rows:
+                    by_run[ir["run_id"]].append(ItemExecution.model_validate_json(ir["payload"]))
                 for run in runs:
-                    run.items = self.list_items(run.id)
+                    run.items = by_run.get(run.id, [])
             return runs
 
     def get_run(self, run_id: str, include_items: bool = True) -> RunRecord | None:
@@ -324,6 +340,37 @@ class ProfilerStore:
             return PerfettoTraceRecord.model_validate_json(row["payload"]) if row else None
 
     def delete_run(self, run_id: str) -> bool:
+        trace_paths: list[str] = []
         with self._lock, self._conn:
+            run_row = self._conn.execute(
+                "SELECT experiment_id FROM runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            if not run_row:
+                return False
+            exp_id = run_row["experiment_id"]
+            trace_rows = self._conn.execute(
+                "SELECT file_path FROM traces WHERE run_id = ?", (run_id,)
+            ).fetchall()
+            trace_paths = [r["file_path"] for r in trace_rows if r["file_path"]]
+            self._conn.execute("DELETE FROM traces WHERE run_id = ?", (run_id,))
             cur = self._conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
-            return cur.rowcount > 0
+            exp_row = self._conn.execute(
+                "SELECT run_ids_json FROM experiments WHERE id = ?", (exp_id,)
+            ).fetchone()
+            if exp_row:
+                run_ids = [rid for rid in json.loads(exp_row["run_ids_json"]) if rid != run_id]
+                self._conn.execute(
+                    "UPDATE experiments SET run_ids_json = ? WHERE id = ?",
+                    (json.dumps(run_ids), exp_id),
+                )
+            deleted = cur.rowcount > 0
+
+        traces_root = self.traces_dir.resolve()
+        for raw_path in trace_paths:
+            try:
+                p = Path(raw_path).resolve()
+                if p.is_relative_to(traces_root) and p.is_file():
+                    p.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Failed removing trace file %s for run %s", raw_path, run_id, exc_info=True)
+        return deleted

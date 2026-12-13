@@ -71,6 +71,15 @@ class DeviceTransport(ABC):
     async def check_crash_reason(self, serial: str, package_id: str) -> tuple[str, str]:
         """Inspect device exit-info / logcat to distinguish OOM_KILLED vs NATIVE_CRASH."""
 
+    async def probe_thermals(self, serial: str) -> tuple[float | None, str]:
+        """Lightweight battery temperature & thermal status probe for cooldown polling."""
+        snap = await self.probe_device(serial)
+        return snap.battery_temp_c, snap.thermal_status
+
+    def reset_cpu_baseline(self, serial: str) -> None:
+        """Clear cached CPU delta counters before starting a fresh health session."""
+        return None
+
     async def connect_wireless(self, host_port: str) -> tuple[bool, str]:
         return False, f"Wireless connect not supported on {self.platform} transport."
 

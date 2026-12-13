@@ -3,13 +3,33 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import shlex
 import shutil
 from collections import defaultdict
 from pathlib import Path
 
 from ..models import CpuCluster, DeviceSnapshot, HealthSample, HygienePolicy, SoftwareSnapshot
 from .base import DeviceTransport
+
+logger = logging.getLogger(__name__)
+
+_SAFE_SERIAL_RE = re.compile(r"^[A-Za-z0-9._:@][A-Za-z0-9._:@-]{0,127}$")
+_SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_SAFE_HOST_PORT_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,128}$")
+
+
+def _validate_serial(serial: str) -> str:
+    if not _SAFE_SERIAL_RE.match(serial):
+        raise ValueError(f"Invalid ADB device serial: {serial!r}")
+    return serial
+
+
+def _validate_package(package_id: str) -> str:
+    if not _SAFE_PKG_RE.match(package_id):
+        raise ValueError(f"Invalid Android package/process name: {package_id!r}")
+    return package_id
 
 
 class AdbTransport(DeviceTransport):
@@ -25,6 +45,9 @@ class AdbTransport(DeviceTransport):
     def available(self) -> bool:
         return shutil.which(self.adb_path) is not None or Path(self.adb_path).exists()
 
+    def reset_cpu_baseline(self, serial: str) -> None:
+        self._last_cpu_totals.pop(serial, None)
+
     async def _run_adb(
         self, args: list[str], timeout_sec: float = 30.0
     ) -> tuple[int, str, str]:
@@ -39,17 +62,53 @@ class AdbTransport(DeviceTransport):
         try:
             out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
         except TimeoutError:
-            proc.kill()
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
             await proc.communicate()
+            logger.warning("adb %s timed out after %.1fs", args[:3], timeout_sec)
             return 124, "", f"adb timed out after {timeout_sec}s"
-        return (
-            proc.returncode or 0,
-            out_b.decode("utf-8", errors="replace"),
-            err_b.decode("utf-8", errors="replace"),
-        )
+        except BaseException:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            raise
+        rc = proc.returncode or 0
+        out = out_b.decode("utf-8", errors="replace")
+        err = err_b.decode("utf-8", errors="replace")
+        if rc != 0:
+            logger.debug("adb %s exited %d: %s", args[:3], rc, err.strip()[:200])
+        return rc, out, err
 
     async def shell(self, serial: str, cmd: str, timeout_sec: float = 30.0) -> tuple[int, str, str]:
+        _validate_serial(serial)
         return await self._run_adb(["-s", serial, "shell", cmd], timeout_sec=timeout_sec)
+
+    async def probe_thermals(self, serial: str) -> tuple[float | None, str]:
+        """Lightweight single-command thermal/battery probe to avoid heating device during cooldown."""
+        _, raw, _ = await self.shell(
+            serial,
+            "dumpsys battery 2>/dev/null | grep -m1 'temperature:'; "
+            "dumpsys thermalservice 2>/dev/null | grep -m1 'Current status:'",
+            timeout_sec=5.0,
+        )
+        temp_c: float | None = None
+        thermal = "UNKNOWN"
+        for line in raw.splitlines():
+            s = line.strip()
+            if s.startswith("temperature:"):
+                tenths = _safe_int(s.split(":", 1)[1])
+                if tenths is not None:
+                    temp_c = round(tenths / 10.0, 1)
+            elif "Current status:" in s:
+                thermal = _map_thermal_status(s.split(":", 1)[1].strip())
+        return temp_c, thermal
 
     async def discover_serials(self) -> list[tuple[str, str]]:
         code, stdout, _ = await self._run_adb(["devices", "-l"], timeout_sec=5.0)
@@ -137,9 +196,9 @@ class AdbTransport(DeviceTransport):
             elif line.startswith("CORE:"):
                 parts = line.split(":")
                 if len(parts) == 4:
-                    lo = int(parts[1] or 0) // 1000
-                    hi = int(parts[2] or 0) // 1000
-                    cur = int(parts[3] or 0) // 1000
+                    lo = (_safe_int(parts[1]) or 0) // 1000
+                    hi = (_safe_int(parts[2]) or 0) // 1000
+                    cur = (_safe_int(parts[3]) or 0) // 1000
                     if hi > 0:
                         cluster_buckets[(lo, hi)].append(cur)
 
@@ -161,9 +220,9 @@ class AdbTransport(DeviceTransport):
         _, sys_raw, _ = await self.shell(
             serial,
             "grep -E '^(MemTotal|MemAvailable|SwapTotal):' /proc/meminfo; "
-            "df -k /data 2>/dev/null | tail -n 1; "
+            "df -Pk /data 2>/dev/null | tail -n 1; "
             "dumpsys SurfaceFlinger 2>/dev/null | grep -m1 'GLES:'; "
-            "pm list features 2>/dev/null | grep -i vulkan | head -n 4; "
+            "pm list features 2>/dev/null | grep -i vulkan; "
             "ls /dev/edgetpu* /sys/class/edgetpu /vendor/lib64/libQnnHtp.so 2>/dev/null | head -n 5; "
             "dumpsys battery 2>/dev/null | grep -E 'level:|temperature:|status:|USB powered:'; "
             "dumpsys thermalservice 2>/dev/null | grep -m1 'Current status:'",
@@ -177,7 +236,7 @@ class AdbTransport(DeviceTransport):
         battery_temp_c: float | None = None
         charging_state = "UNKNOWN"
         usb_powered: bool | None = None
-        thermal_status = "NONE"
+        thermal_status = "UNKNOWN"
 
         for line in sys_raw.splitlines():
             s = line.strip()
@@ -273,9 +332,10 @@ class AdbTransport(DeviceTransport):
 
         engine_versions: dict[str, str] = {}
         if package_id:
+            safe_pkg = shlex.quote(_validate_package(package_id))
             _, pkg_out, _ = await self.shell(
                 serial,
-                f"dumpsys package {package_id} 2>/dev/null | grep -m1 versionName",
+                f"dumpsys package {safe_pkg} 2>/dev/null | grep -m1 versionName",
                 timeout_sec=5.0,
             )
             if "versionName=" in pkg_out:
@@ -297,14 +357,17 @@ class AdbTransport(DeviceTransport):
     async def sample_health(
         self, serial: str, t_ms: int, process_name: str | None = None
     ) -> HealthSample:
-        pkg = process_name or "dev.localchat.mobile_llm_app"
+        pkg = _validate_package(process_name or "dev.localchat.mobile_llm_app")
+        safe_pkg = shlex.quote(pkg)
         cmd = (
             "head -n 1 /proc/stat; "
             "grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; "
-            f"dumpsys meminfo {pkg} 2>/dev/null | grep -E 'TOTAL PSS:|TOTAL RSS:|Graphics:|Native Heap' | head -n 4; "
+            f"dumpsys meminfo {safe_pkg} 2>/dev/null | grep -E 'TOTAL PSS:|TOTAL RSS:|Graphics:'; "
             "cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null | sed 's/^/GPU_PCT:/'; "
             "cat /sys/class/kgsl/kgsl-3d0/devfreq/cur_freq 2>/dev/null | sed 's/^/GPU_HZ:/'; "
             "cat /sys/class/edgetpu/edgetpu-soc/utilization 2>/dev/null | sed 's/^/TPU_PCT:/'; "
+            "cat /sys/class/power_supply/battery/current_now 2>/dev/null | sed 's/^/SYS_CURR:/'; "
+            "cat /sys/class/power_supply/battery/voltage_now 2>/dev/null | sed 's/^/SYS_VOLT:/'; "
             "dumpsys battery 2>/dev/null | grep -E 'temperature:|voltage:|current now:'; "
             "dumpsys thermalservice 2>/dev/null | grep -m1 'Current status:'"
         )
@@ -326,7 +389,7 @@ class AdbTransport(DeviceTransport):
         for line in out.splitlines():
             s = line.strip()
             if s.startswith("cpu "):
-                parts = [int(x) for x in s.split()[1:] if x.isdigit()]
+                parts = [int(x) for x in s.split()[1:9] if x.isdigit()]
                 if len(parts) >= 4:
                     idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
                     total = sum(parts)
@@ -363,18 +426,27 @@ class AdbTransport(DeviceTransport):
                 m = re.search(r"(\d+(?:\.\d+)?)", s)
                 if m:
                     tpu_pct = min(100.0, float(m.group(1)))
+            elif s.startswith("SYS_CURR:"):
+                raw_c = _safe_int(s.split(":", 1)[1])
+                if raw_c is not None:
+                    # Linux power_supply current_now is microamps (µA).
+                    battery_ma = abs(raw_c) / 1000.0
+            elif s.startswith("SYS_VOLT:"):
+                raw_v = _safe_int(s.split(":", 1)[1])
+                if raw_v and raw_v > 0:
+                    battery_mv = raw_v / 1000.0 if raw_v > 100_000 else float(raw_v)
             elif s.startswith("temperature:"):
                 tenths = _safe_int(s.split(":", 1)[1])
                 if tenths is not None:
                     battery_temp_c = round(tenths / 10.0, 1)
-            elif s.startswith("voltage:"):
+            elif s.startswith("voltage:") and battery_mv is None:
                 mv = _safe_int(s.split(":", 1)[1])
                 if mv:
                     battery_mv = float(mv)
-            elif s.startswith("current now:"):
+            elif s.startswith("current now:") and battery_ma is None:
                 ua = _safe_int(s.split(":", 1)[1])
                 if ua is not None:
-                    battery_ma = abs(ua) / 1000.0 if abs(ua) > 10000 else abs(float(ua))
+                    battery_ma = abs(ua) / 1000.0 if abs(ua) > 50_000 else abs(float(ua))
             elif "Current status:" in s:
                 thermal_status = _map_thermal_status(s.split(":", 1)[1].strip())
 
@@ -410,7 +482,7 @@ class AdbTransport(DeviceTransport):
 
     async def remote_sha256(self, serial: str, remote_path: str) -> str | None:
         code, out, _ = await self.shell(
-            serial, f"sha256sum '{remote_path}' 2>/dev/null", timeout_sec=120.0
+            serial, f"sha256sum {shlex.quote(remote_path)} 2>/dev/null", timeout_sec=120.0
         )
         if code != 0 or not out.strip():
             return None
@@ -418,8 +490,9 @@ class AdbTransport(DeviceTransport):
         return token if len(token) == 64 else None
 
     async def push_file(self, serial: str, local_path: Path, remote_path: str) -> None:
+        _validate_serial(serial)
         parent = str(Path(remote_path).parent)
-        await self.shell(serial, f"mkdir -p '{parent}'", timeout_sec=10.0)
+        await self.shell(serial, f"mkdir -p {shlex.quote(parent)}", timeout_sec=10.0)
         code, _, err = await self._run_adb(
             ["-s", serial, "push", str(local_path), remote_path], timeout_sec=600.0
         )
@@ -427,6 +500,7 @@ class AdbTransport(DeviceTransport):
             raise RuntimeError(f"adb push failed for {local_path.name}: {err.strip()}")
 
     async def pull_file(self, serial: str, remote_path: str, local_path: Path) -> None:
+        _validate_serial(serial)
         local_path.parent.mkdir(parents=True, exist_ok=True)
         code, _, err = await self._run_adb(
             ["-s", serial, "pull", remote_path, str(local_path)], timeout_sec=300.0
@@ -435,6 +509,7 @@ class AdbTransport(DeviceTransport):
             raise RuntimeError(f"adb pull failed for {remote_path}: {err.strip()}")
 
     async def forward_port(self, serial: str, local_port: int, remote_port: int) -> None:
+        _validate_serial(serial)
         code, _, err = await self._run_adb(
             ["-s", serial, "forward", f"tcp:{local_port}", f"tcp:{remote_port}"],
             timeout_sec=10.0,
@@ -443,6 +518,7 @@ class AdbTransport(DeviceTransport):
             raise RuntimeError(f"adb forward failed: {err.strip()}")
 
     async def remove_forward(self, serial: str, local_port: int) -> None:
+        _validate_serial(serial)
         await self._run_adb(["-s", serial, "forward", "--remove", f"tcp:{local_port}"])
 
     async def apply_hygiene(self, serial: str, policy: HygienePolicy) -> dict[str, str]:
@@ -452,11 +528,12 @@ class AdbTransport(DeviceTransport):
             prior["airplane_mode_on"] = cur.strip() or "0"
             await self.shell(serial, "cmd connectivity airplane-mode enable")
         if policy.screen_brightness is not None:
+            brightness = max(0, min(255, int(policy.screen_brightness)))
             _, cur_b, _ = await self.shell(serial, "settings get system screen_brightness")
             prior["screen_brightness"] = cur_b.strip()
             await self.shell(
                 serial,
-                f"settings put system screen_brightness {policy.screen_brightness}",
+                f"settings put system screen_brightness {brightness}",
             )
         return prior
 
@@ -470,9 +547,10 @@ class AdbTransport(DeviceTransport):
             )
 
     async def check_crash_reason(self, serial: str, package_id: str) -> tuple[str, str]:
+        safe_pkg = shlex.quote(_validate_package(package_id))
         _, exit_out, _ = await self.shell(
             serial,
-            f"dumpsys activity exit-info {package_id} 2>/dev/null | head -n 40",
+            f"dumpsys activity exit-info {safe_pkg} 2>/dev/null | head -n 40",
             timeout_sec=8.0,
         )
         _, log_out, _ = await self.shell(
@@ -488,17 +566,30 @@ class AdbTransport(DeviceTransport):
         return "error", combined[-2000:]
 
     async def connect_wireless(self, host_port: str) -> tuple[bool, str]:
-        code, out, err = await self._run_adb(["connect", host_port], timeout_sec=10.0)
+        hp = host_port.strip()
+        if not hp or hp.startswith("-") or not _SAFE_HOST_PORT_RE.match(hp):
+            return False, f"Invalid wireless host:port '{host_port}'"
+        code, out, err = await self._run_adb(["connect", hp], timeout_sec=10.0)
         msg = (out or err).strip()
-        return code == 0 and "connected" in msg.lower(), msg
+        low = msg.lower()
+        ok = code == 0 and bool(re.search(r"\b(?:connected to|already connected)\b", low))
+        return ok, msg
 
     async def enable_wireless_tcpip(self, serial: str, port: int = 5555) -> tuple[bool, str]:
+        _validate_serial(serial)
+        if not (1 <= port <= 65535):
+            return False, f"Invalid TCP port: {port}"
         _, ip_out, _ = await self.shell(
             serial,
-            "ip -f inet addr show wlan0 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1",
+            "ip -f inet addr show wlan0 2>/dev/null",
             timeout_sec=5.0,
         )
-        ip = ip_out.strip().splitlines()[0] if ip_out.strip() else ""
+        ip_match = re.search(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})/", ip_out)
+        if ip_match:
+            ip = ip_match.group(1)
+        else:
+            bare = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", ip_out)
+            ip = bare.group(1) if bare else ""
         code, out, err = await self._run_adb(["-s", serial, "tcpip", str(port)], timeout_sec=10.0)
         if code != 0:
             return False, (err or out).strip()
