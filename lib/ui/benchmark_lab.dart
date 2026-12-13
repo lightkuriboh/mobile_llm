@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../application/app_log.dart';
+import '../application/app_problem.dart';
 import '../data/artifacts.dart';
 import '../data/catalog.dart';
 import '../data/chat_store.dart';
@@ -86,9 +89,10 @@ class BenchmarkLabView extends StatefulWidget {
 }
 
 class _BenchmarkLabViewState extends State<BenchmarkLabView> {
-  ChatModel? _selectedModel;
+  String? _selectedModelId;
   BenchmarkSuite _suite = BenchmarkSuite.textThroughput;
   bool _running = false;
+  bool _stopping = false;
   bool _cancelled = false;
   String? _status;
   String? _error;
@@ -96,15 +100,46 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
   DeviceHardwareInfo? _hardware;
   AttestationReport? _attestation;
 
+  ChatModel? _resolveModel(List<ChatModel> installed) {
+    if (_selectedModelId != null) {
+      for (final m in installed) {
+        if (m.id == _selectedModelId) return m;
+      }
+    }
+    return installed.firstOrNull;
+  }
+
+  bool _suiteSupported(ChatModel? model, BenchmarkSuite suite) {
+    if (model == null) return true;
+    return switch (suite) {
+      BenchmarkSuite.textThroughput => true,
+      BenchmarkSuite.speculativeAb => model.supportsSpeculative,
+      BenchmarkSuite.loraAb => model.supportsLora,
+      BenchmarkSuite.kvQuantAb ||
+      BenchmarkSuite.threadSweep ||
+      BenchmarkSuite.jsonAdherence => model.format == ModelFormat.gguf,
+    };
+  }
+
   @override
   void initState() {
     super.initState();
     final ready = widget.files.allModels.where(widget.files.ready).toList();
-    _selectedModel =
+    final initial =
         widget.initialModel != null && widget.files.ready(widget.initialModel!)
         ? widget.initialModel
         : ready.firstOrNull;
+    _selectedModelId = initial?.id;
     _loadDiagnostics();
+  }
+
+  @override
+  void dispose() {
+    if (_running) {
+      _cancelled = true;
+      unawaited(widget.runtime.stop());
+    }
+    super.dispose();
   }
 
   Future<void> _loadDiagnostics() async {
@@ -112,8 +147,15 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
     AttestationReport? att;
     try {
       att = await widget.vault.attest();
-    } catch (_) {
-      // Optional on host tests.
+    } on AppProblem catch (error) {
+      appLog('benchmark', 'Attestation unavailable', error: error);
+    } catch (error, stackTrace) {
+      appLog(
+        'benchmark',
+        'Unexpected attestation error',
+        error: error,
+        stackTrace: stackTrace,
+      );
     }
     if (mounted) {
       setState(() {
@@ -123,7 +165,7 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
     }
   }
 
-  Future<BenchmarkResultRow> _measureTurn({
+  Future<({BenchmarkResultRow row, String fullText})> _measureTurn({
     required ChatModel model,
     required Profile profile,
     required String label,
@@ -141,6 +183,7 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
       prompt,
       null,
     )) {
+      if (_cancelled) break;
       if (delta.trim().isNotEmpty) {
         ttftMs ??= watch.elapsedMicroseconds / 1000;
       }
@@ -164,30 +207,55 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
         validation = 'JSON: INVALID';
       }
     }
-    return BenchmarkResultRow(
+    final peakRss = (metrics?.peakRssMb ?? 0) > 0
+        ? metrics!.peakRssMb
+        : ((mem?.rssMb ?? 0) > 0 ? mem!.rssMb : null);
+    final row = BenchmarkResultRow(
       label: label,
       elapsedMs: watch.elapsedMicroseconds / 1000,
       ttftMs: ttftMs,
       tokensPerSecond: metrics?.tokensPerSecond,
       cachedPromptTokens: metrics?.cachedPromptTokens,
       acceptanceRate: metrics?.acceptanceRate,
-      peakRssMb: metrics?.peakRssMb ?? mem?.peakRssMb,
+      peakRssMb: peakRss,
       backend: metrics?.backend ?? profile.backend,
       thermalStatus: metrics?.thermalStatus ?? mem?.thermalStatus,
       batteryTempC: metrics?.batteryTempC ?? mem?.batteryTempC,
       validationTag: validation,
       outputPreview: raw.length > 96 ? '${raw.substring(0, 96)}…' : raw,
     );
+    return (row: row, fullText: raw);
   }
 
   Future<void> _stop() async {
+    if (_stopping) return;
     _cancelled = true;
-    await widget.runtime.stop();
+    setState(() {
+      _stopping = true;
+      _status = 'Stopping…';
+    });
+    try {
+      await widget.runtime.stop();
+    } catch (error, stackTrace) {
+      appLog('benchmark', 'Stop failed', error: error, stackTrace: stackTrace);
+    } finally {
+      if (mounted) setState(() => _stopping = false);
+    }
   }
 
   Future<void> _run() async {
-    final model = _selectedModel;
+    final installed = widget.files.allModels.where(widget.files.ready).toList();
+    final model = _resolveModel(installed);
     if (model == null || _running) return;
+    if (!_suiteSupported(model, _suite)) {
+      setState(() {
+        _error =
+            'Suite ${_suite.name} is not supported by ${model.engine.label} models.';
+      });
+      return;
+    }
+    final strings = AppLocalizations.of(context);
+    var completionNote = 'Completed';
     setState(() {
       _running = true;
       _cancelled = false;
@@ -218,9 +286,9 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
             history: const [],
             prompt: benchPrompt,
           );
-          if (!mounted) return;
+          if (!mounted || _cancelled) break;
           setState(() {
-            _results.add(r1);
+            _results.add(r1.row);
             _status = 'Run 2/2 (Warm KV Reuse / Turn 2)…';
           });
           final r2 = await _measureTurn(
@@ -232,12 +300,13 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
                 question: benchPrompt,
                 image: null,
                 audio: null,
-                answer: r1.outputPreview,
+                answer: r1.fullText,
               ),
             ],
             prompt: followPrompt,
           );
-          if (mounted) setState(() => _results.add(r2));
+          if (!mounted || _cancelled) break;
+          setState(() => _results.add(r2.row));
 
         case BenchmarkSuite.speculativeAb:
           const off = Profile(
@@ -250,6 +319,7 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
           final drafters = model.supportsExternalDrafter
               ? await widget.files.drafters(model)
               : const <DraftModel>[];
+          if (!mounted || _cancelled) break;
           final specMode = model.supportsMtp
               ? 'on'
               : (drafters.isNotEmpty ? 'draft' : 'ngram');
@@ -266,9 +336,9 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
             history: const [],
             prompt: benchPrompt,
           );
-          if (!mounted) return;
+          if (!mounted || _cancelled) break;
           setState(() {
-            _results.add(baseline);
+            _results.add(baseline.row);
             _status = 'A/B 2/2: Speculative ($specMode)…';
           });
           final spec = await _measureTurn(
@@ -278,12 +348,14 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
             history: const [],
             prompt: benchPrompt,
           );
-          if (mounted) setState(() => _results.add(spec));
+          if (!mounted || _cancelled) break;
+          setState(() => _results.add(spec.row));
 
         case BenchmarkSuite.loraAb:
           final adapters = model.supportsLora
               ? await widget.files.adapters(model)
               : const <LoraAdapter>[];
+          if (!mounted || _cancelled) break;
           const base = Profile(temperature: 0, seed: 42, output: 96);
           setState(() => _status = 'A/B 1/2: Base weights…');
           final rBase = await _measureTurn(
@@ -293,11 +365,13 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
             history: const [],
             prompt: benchPrompt,
           );
-          if (!mounted) return;
-          setState(() => _results.add(rBase));
+          if (!mounted || _cancelled) break;
+          setState(() => _results.add(rBase.row));
           if (adapters.isNotEmpty) {
             final adapter = adapters.first;
-            setState(() => _status = 'A/B 2/2: Hot-swap LoRA (${adapter.label})…');
+            setState(
+              () => _status = 'A/B 2/2: Hot-swap LoRA (${adapter.label})…',
+            );
             final rLora = await _measureTurn(
               model: model,
               profile: base.copyWith(loraId: adapter.id),
@@ -305,27 +379,41 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
               history: const [],
               prompt: benchPrompt,
             );
-            if (mounted) setState(() => _results.add(rLora));
+            if (!mounted || _cancelled) break;
+            setState(() => _results.add(rLora.row));
+          } else {
+            completionNote =
+                'Completed (no LoRA adapters installed — ran base weights only)';
           }
 
         case BenchmarkSuite.kvQuantAb:
-          const base = Profile(temperature: 0, seed: 42, output: 64, window: 2048);
+          const base = Profile(
+            temperature: 0,
+            seed: 42,
+            output: 64,
+            window: 2048,
+          );
           for (final (i, kv) in const ['f16', 'q8_0', 'q4_0'].indexed) {
             if (_cancelled) break;
             setState(() => _status = 'KV ${i + 1}/3: ${kv.toUpperCase()}…');
-            final row = await _measureTurn(
+            final result = await _measureTurn(
               model: model,
               profile: base.copyWith(kvCacheType: kv),
               label: 'KV ${kv.toUpperCase()}',
               history: const [],
               prompt: benchPrompt,
             );
-            if (!mounted) return;
-            setState(() => _results.add(row));
+            if (!mounted || _cancelled) break;
+            setState(() => _results.add(result.row));
           }
 
         case BenchmarkSuite.threadSweep:
-          const base = Profile(temperature: 0, seed: 42, output: 64, window: 2048);
+          const base = Profile(
+            temperature: 0,
+            seed: 42,
+            output: 64,
+            window: 2048,
+          );
           final maxCores = (_hardware?.cpuCores ?? 0) > 0
               ? _hardware!.cpuCores
               : Platform.numberOfProcessors;
@@ -340,15 +428,15 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
             setState(
               () => _status = 'Threads ${i + 1}/${threadList.length}: $name…',
             );
-            final row = await _measureTurn(
+            final result = await _measureTurn(
               model: model,
               profile: base.copyWith(threads: t),
               label: 'CPU $name',
               history: const [],
               prompt: benchPrompt,
             );
-            if (!mounted) return;
-            setState(() => _results.add(row));
+            if (!mounted || _cancelled) break;
+            setState(() => _results.add(result.row));
           }
 
         case BenchmarkSuite.jsonAdherence:
@@ -359,8 +447,10 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
             window: 2048,
             jsonMode: true,
           );
-          setState(() => _status = 'Validating grammar-constrained JSON output…');
-          final row = await _measureTurn(
+          setState(
+            () => _status = 'Validating grammar-constrained JSON output…',
+          );
+          final result = await _measureTurn(
             model: model,
             profile: base,
             label: 'Structured JSON',
@@ -368,26 +458,33 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
             prompt: jsonPrompt,
             validateJson: true,
           );
-          if (mounted) setState(() => _results.add(row));
+          if (!mounted || _cancelled) break;
+          setState(() => _results.add(result.row));
       }
-      if (mounted) setState(() => _status = 'Completed');
+      if (mounted) {
+        setState(() => _status = _cancelled ? strings.stopped : completionNote);
+      }
     } catch (e) {
       if (mounted) {
-        setState(
-          () => _error = localizedException(AppLocalizations.of(context), e),
-        );
+        setState(() => _error = localizedException(strings, e));
       }
     } finally {
       if (mounted) setState(() => _running = false);
     }
   }
 
-  String _formatMarkdown() {
+  String _formatMarkdown(ChatModel? model) {
     final buf = StringBuffer()
-      ..writeln('### Pocket Chat Benchmark — ${_selectedModel?.label ?? ''} (${_suite.name})')
+      ..writeln(
+        '### Pocket Chat Benchmark — ${model?.label ?? ''} (${_suite.name})',
+      )
       ..writeln()
-      ..writeln('| Case | Backend | Total (ms) | TTFT (ms) | Decode (tok/s) | KV Hit | Acc (%) | Peak RSS (MB) | Thermal | Check |')
-      ..writeln('| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |');
+      ..writeln(
+        '| Case | Backend | Total (ms) | TTFT (ms) | Decode (tok/s) | KV Hit | Acc (%) | Peak RSS (MB) | Thermal | Check |',
+      )
+      ..writeln(
+        '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |',
+      );
     for (final r in _results) {
       final thermal = [
         if (r.thermalStatus != null) r.thermalStatus!,
@@ -409,10 +506,10 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
     return buf.toString();
   }
 
-  Future<void> _copyJson() async {
+  Future<void> _copyJson(ChatModel? model) async {
     final payload = {
-      'model': _selectedModel?.id,
-      'engine': _selectedModel?.engine.name,
+      'model': model?.id,
+      'engine': model?.engine.name,
       'suite': _suite.name,
       'hardware': _hardware == null
           ? null
@@ -442,8 +539,8 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
     }
   }
 
-  Future<void> _copyMarkdown() async {
-    await Clipboard.setData(ClipboardData(text: _formatMarkdown()));
+  Future<void> _copyMarkdown(ChatModel? model) async {
+    await Clipboard.setData(ClipboardData(text: _formatMarkdown(model)));
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(AppLocalizations.of(context).copiedReport)),
@@ -455,121 +552,144 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
   Widget build(BuildContext context) {
     final strings = AppLocalizations.of(context);
     final installed = widget.files.allModels.where(widget.files.ready).toList();
+    final selectedModel = _resolveModel(installed);
+    final isTwoRunAb =
+        _suite == BenchmarkSuite.textThroughput ||
+        _suite == BenchmarkSuite.speculativeAb ||
+        _suite == BenchmarkSuite.loraAb;
     double? speedup;
-    if (_results.length == 2 &&
+    if (!_running &&
+        isTwoRunAb &&
+        _results.length == 2 &&
         _results[0].tokensPerSecond != null &&
         _results[1].tokensPerSecond != null &&
         _results[0].tokensPerSecond! > 0) {
       speedup = _results[1].tokensPerSecond! / _results[0].tokensPerSecond!;
     }
 
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(strings.benchmarkLab),
-        actions: [
-          if (_results.isNotEmpty) ...[
-            IconButton(
-              tooltip: strings.exportMarkdown,
-              icon: const Icon(Icons.table_chart_outlined),
-              onPressed: _copyMarkdown,
-            ),
-            IconButton(
-              tooltip: strings.exportJson,
-              icon: const Icon(Icons.copy_all_outlined),
-              onPressed: _copyJson,
-            ),
+    return PopScope(
+      canPop: true,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop && _running) {
+          _cancelled = true;
+          unawaited(widget.runtime.stop());
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(strings.benchmarkLab),
+          actions: [
+            if (_results.isNotEmpty) ...[
+              IconButton(
+                tooltip: strings.exportMarkdown,
+                icon: const Icon(Icons.table_chart_outlined),
+                onPressed: () => _copyMarkdown(selectedModel),
+              ),
+              IconButton(
+                tooltip: strings.exportJson,
+                icon: const Icon(Icons.copy_all_outlined),
+                onPressed: () => _copyJson(selectedModel),
+              ),
+            ],
           ],
-        ],
-      ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  DropdownButtonFormField<ChatModel>(
-                    initialValue: installed.contains(_selectedModel)
-                        ? _selectedModel
-                        : installed.firstOrNull,
-                    isExpanded: true,
-                    decoration: InputDecoration(labelText: strings.modelsTab),
-                    items: [
-                      for (final m in installed)
-                        DropdownMenuItem(
-                          value: m,
-                          child: Text(
-                            '${m.engine.label} · ${m.label}',
-                            overflow: TextOverflow.ellipsis,
+        ),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    DropdownButtonFormField<String>(
+                      initialValue: selectedModel?.id,
+                      isExpanded: true,
+                      decoration: InputDecoration(labelText: strings.modelsTab),
+                      items: [
+                        for (final m in installed)
+                          DropdownMenuItem(
+                            value: m.id,
+                            child: Text(
+                              '${m.engine.label} · ${m.label}',
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
-                        ),
-                    ],
-                    onChanged: _running
-                        ? null
-                        : (v) => setState(() => _selectedModel = v),
-                  ),
-                  const SizedBox(height: 10),
-                  DropdownButtonFormField<BenchmarkSuite>(
-                    initialValue: _suite,
-                    isExpanded: true,
-                    decoration: InputDecoration(labelText: strings.benchmarkLab),
-                    items: [
-                      DropdownMenuItem(
-                        value: BenchmarkSuite.textThroughput,
-                        child: Text(strings.textThroughputBench),
-                      ),
-                      DropdownMenuItem(
-                        value: BenchmarkSuite.speculativeAb,
-                        child: Text(strings.speculativeAbBench),
-                      ),
-                      DropdownMenuItem(
-                        value: BenchmarkSuite.loraAb,
-                        child: Text(strings.loraAbBench),
-                      ),
-                      DropdownMenuItem(
-                        value: BenchmarkSuite.kvQuantAb,
-                        child: Text(strings.kvQuantBench),
-                      ),
-                      DropdownMenuItem(
-                        value: BenchmarkSuite.threadSweep,
-                        child: Text(strings.threadSweepBench),
-                      ),
-                      DropdownMenuItem(
-                        value: BenchmarkSuite.jsonAdherence,
-                        child: Text(strings.jsonModeBench),
-                      ),
-                    ],
-                    onChanged: _running
-                        ? null
-                        : (v) => setState(() => _suite = v!),
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      FilledButton.icon(
-                        onPressed: _running || _selectedModel == null
-                            ? null
-                            : _run,
-                        icon: const Icon(Icons.play_arrow),
-                        label: Text(strings.runBenchmark),
-                      ),
-                      if (_running) ...[
-                        const SizedBox(width: 12),
-                        const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        ),
-                        const SizedBox(width: 8),
-                        TextButton(
-                          onPressed: _stop,
-                          child: Text(strings.stop),
-                        ),
                       ],
-                    ],
-                  ),
+                      onChanged: _running
+                          ? null
+                          : (id) => setState(() {
+                              _selectedModelId = id;
+                              final next = _resolveModel(installed);
+                              if (!_suiteSupported(next, _suite)) {
+                                _suite = BenchmarkSuite.textThroughput;
+                              }
+                            }),
+                    ),
+                    const SizedBox(height: 10),
+                    DropdownButtonFormField<BenchmarkSuite>(
+                      initialValue: _suiteSupported(selectedModel, _suite)
+                          ? _suite
+                          : BenchmarkSuite.textThroughput,
+                      isExpanded: true,
+                      decoration: InputDecoration(
+                        labelText: strings.benchmarkLab,
+                      ),
+                      items: [
+                        for (final entry in [
+                          (
+                            BenchmarkSuite.textThroughput,
+                            strings.textThroughputBench,
+                          ),
+                          (
+                            BenchmarkSuite.speculativeAb,
+                            strings.speculativeAbBench,
+                          ),
+                          (BenchmarkSuite.loraAb, strings.loraAbBench),
+                          (BenchmarkSuite.kvQuantAb, strings.kvQuantBench),
+                          (
+                            BenchmarkSuite.threadSweep,
+                            strings.threadSweepBench,
+                          ),
+                          (BenchmarkSuite.jsonAdherence, strings.jsonModeBench),
+                        ])
+                          if (_suiteSupported(selectedModel, entry.$1))
+                            DropdownMenuItem(
+                              value: entry.$1,
+                              child: Text(entry.$2),
+                            ),
+                      ],
+                      onChanged: _running
+                          ? null
+                          : (v) {
+                              if (v != null) setState(() => _suite = v);
+                            },
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        FilledButton.icon(
+                          onPressed: _running || selectedModel == null
+                              ? null
+                              : _run,
+                          icon: const Icon(Icons.play_arrow),
+                          label: Text(strings.runBenchmark),
+                        ),
+                        if (_running) ...[
+                          const SizedBox(width: 12),
+                          const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          const SizedBox(width: 8),
+                          TextButton(
+                            onPressed: _stopping ? null : _stop,
+                            child: Text(strings.stop),
+                          ),
+                        ],
+                      ],
+                    ),
                   if (_status != null)
                     Padding(
                       padding: const EdgeInsets.only(top: 8),
@@ -683,6 +803,7 @@ class _BenchmarkLabViewState extends State<BenchmarkLabView> {
             ),
           ),
         ],
+      ),
       ),
     );
   }

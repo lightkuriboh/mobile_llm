@@ -60,7 +60,17 @@ class _EditorState extends State<_Editor> {
   final form = GlobalKey<FormState>();
   late final p = widget.profile;
   AppLocalizations get strings => AppLocalizations.of(context);
-  NumberFormat get decimal => NumberFormat('0.0########', strings.localeName);
+  NumberFormat? _decimal;
+  String? _decimalLocale;
+  NumberFormat get decimal {
+    final locale = strings.localeName;
+    if (_decimal == null || _decimalLocale != locale) {
+      _decimalLocale = locale;
+      _decimal = NumberFormat('0.0########', locale);
+    }
+    return _decimal!;
+  }
+
   List<String> values(Profile profile) => [
     profile.prompt,
     decimal.format(profile.temperature),
@@ -70,19 +80,20 @@ class _EditorState extends State<_Editor> {
     '${profile.output}',
     profile.seed?.toString() ?? '',
   ];
-  late final fields = values(p)
+  List<TextEditingController>? _fields;
+  List<TextEditingController> get fields => _fields ??= values(p)
       .map((s) => TextEditingController(text: s))
       .toList();
   late String backend = p.backend;
   late bool speculativeDecoding = p.speculativeDecoding;
   late String speculativeMode = p.effectiveSpeculativeMode;
   late String draftModelId = p.draftModelId ?? '';
-  late int draftMax = p.draftMax;
+  late int draftMax = p.draftMax.clamp(1, 16);
   late String loraId = p.loraId ?? '';
-  late double loraScale = p.loraScale;
+  late double loraScale = p.loraScale.clamp(0.0, 2.0);
   late String kvCacheType = p.kvCacheType;
   late bool flashAttention = p.flashAttention;
-  late double dryMultiplier = p.dryMultiplier;
+  late double dryMultiplier = p.dryMultiplier.clamp(0.0, 2.0);
   late bool enableThinking = p.enableThinking;
   late int threads = p.threads;
   late int batchSize = p.batchSize;
@@ -91,16 +102,25 @@ class _EditorState extends State<_Editor> {
 
   double? parseDecimal(String value) =>
       double.tryParse(value.trim().replaceAll(',', '.'));
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _fields ??= values(p).map((s) => TextEditingController(text: s)).toList();
+  }
+
   @override
   void dispose() {
-    for (final f in fields) {
-      f.dispose();
+    if (_fields case final list?) {
+      for (final f in list) {
+        f.dispose();
+      }
     }
     super.dispose();
   }
 
   String? validate(int i, String s) {
-    if (i == 0 || (i == 6 && s.isEmpty)) return null;
+    if (i == 0 || (i == 6 && s.trim().isEmpty)) return null;
     final n = i < 3 ? parseDecimal(s) : int.tryParse(s.trim());
     final bounds = [
       (0, 0),
@@ -230,13 +250,13 @@ class _EditorState extends State<_Editor> {
                 if (currentLlamaMode != 'off')
                   ListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: Text('${strings.draftMaxTokens}: $draftMax'),
+                    title: Text('${strings.draftMaxTokens}: ${draftMax.clamp(1, 16)}'),
                     subtitle: Slider(
-                      value: draftMax.toDouble(),
+                      value: draftMax.clamp(1, 16).toDouble(),
                       min: 1,
                       max: 16,
                       divisions: 15,
-                      label: '$draftMax',
+                      label: '${draftMax.clamp(1, 16)}',
                       onChanged: (v) => setState(() => draftMax = v.round()),
                     ),
                   ),
@@ -402,6 +422,7 @@ class _EditorState extends State<_Editor> {
                 DropdownButtonFormField<String>(
                   key: ValueKey(currentBackend),
                   initialValue: currentBackend,
+                  isExpanded: true,
                   decoration: InputDecoration(labelText: strings.backend),
                   items: [
                     for (final b in backendOptions)
@@ -448,9 +469,32 @@ class _EditorState extends State<_Editor> {
         FilledButton(
           onPressed: () {
             if (!form.currentState!.validate()) return;
-            final effectiveMode = widget.supportsLlamaSpeculative
+            final validDraftId =
+                widget.supportsLlamaSpeculative &&
+                    draftModelId.isNotEmpty &&
+                    (drafters == null ||
+                        drafters.any((d) => d.id == draftModelId))
+                ? draftModelId
+                : null;
+            var effectiveMode = widget.supportsLlamaSpeculative
                 ? currentLlamaMode
                 : (widget.supportsMtp && speculativeDecoding ? 'on' : 'off');
+            if (effectiveMode == 'draft' && validDraftId == null) {
+              effectiveMode = 'ngram';
+            }
+            final normalizedKv = const ['f16', 'q8_0', 'q4_0'].contains(
+              kvCacheType,
+            )
+                ? kvCacheType
+                : 'f16';
+            final normalizedThreads = const [0, 2, 4, 6, 8].contains(threads)
+                ? threads
+                : 0;
+            final normalizedBatch = const [0, 128, 256, 512, 1024].contains(
+              batchSize,
+            )
+                ? batchSize
+                : 0;
             Navigator.pop(
               context,
               Profile(
@@ -464,19 +508,16 @@ class _EditorState extends State<_Editor> {
                 backend: widget.execuTorch ? 'cpu' : currentBackend,
                 speculativeDecoding: effectiveMode != 'off',
                 speculativeMode: effectiveMode,
-                draftModelId:
-                    widget.supportsLlamaSpeculative && draftModelId.isNotEmpty
-                    ? draftModelId
-                    : null,
-                draftMax: draftMax,
+                draftModelId: validDraftId,
+                draftMax: draftMax.clamp(1, 16),
                 loraId: adapters != null && loraId.isNotEmpty ? loraId : null,
-                loraScale: loraScale,
-                kvCacheType: kvCacheType,
+                loraScale: loraScale.clamp(0.0, 2.0),
+                kvCacheType: normalizedKv,
                 flashAttention: flashAttention,
-                dryMultiplier: dryMultiplier,
+                dryMultiplier: dryMultiplier.clamp(0.0, 2.0),
                 enableThinking: enableThinking,
-                threads: threads,
-                batchSize: batchSize,
+                threads: normalizedThreads,
+                batchSize: normalizedBatch,
                 jsonMode: jsonMode,
                 extraLoras: adapters != null && loraId.isNotEmpty
                     ? {

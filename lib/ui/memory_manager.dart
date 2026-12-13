@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import '../data/artifacts.dart';
@@ -5,6 +6,7 @@ import '../data/catalog.dart';
 import '../inference/runtime.dart';
 import '../inference/system_health.dart';
 import '../l10n/app_localizations.dart';
+import 'localized_problem.dart';
 
 String _formatMb(double mb) => mb >= 1024
     ? '${(mb / 1024).toStringAsFixed(2)} GB'
@@ -34,6 +36,7 @@ class ResidentModelCard extends StatefulWidget {
 
 class _ResidentModelCardState extends State<ResidentModelCard> {
   HealthSample? _ram;
+  bool _unloading = false;
 
   @override
   void initState() {
@@ -59,12 +62,31 @@ class _ResidentModelCardState extends State<ResidentModelCard> {
   }
 
   void _onResidentChange() {
+    // Avoid sampling during active generation so SystemHealthSession CPU deltas
+    // are not perturbed.
+    if (widget.runtime.residentModel.value?.status ==
+        ResidentModelStatus.generating) {
+      return;
+    }
     _refreshRam();
   }
 
   Future<void> _refreshRam() async {
     final sample = await widget.healthService.snapshot();
     if (mounted) setState(() => _ram = sample);
+  }
+
+  Future<void> _handleUnload() async {
+    if (_unloading) return;
+    setState(() => _unloading = true);
+    try {
+      await widget.onUnload();
+    } finally {
+      if (mounted) {
+        setState(() => _unloading = false);
+        await _refreshRam();
+      }
+    }
   }
 
   @override
@@ -86,9 +108,12 @@ class _ResidentModelCardState extends State<ResidentModelCard> {
           ResidentModelStatus.loading => Colors.amber,
           null => colors.outline,
         };
+        final loading = info?.status == ResidentModelStatus.loading;
+        final generating = info?.status == ResidentModelStatus.generating;
         final canUnload =
             info != null &&
             !widget.busy &&
+            !_unloading &&
             info.status == ResidentModelStatus.loaded;
 
         return Card(
@@ -111,9 +136,9 @@ class _ResidentModelCardState extends State<ResidentModelCard> {
                     ),
                     IconButton(
                       visualDensity: VisualDensity.compact,
-                      tooltip: strings.memoryManager,
+                      tooltip: 'Refresh RAM',
                       icon: const Icon(Icons.refresh, size: 18),
-                      onPressed: _refreshRam,
+                      onPressed: generating ? null : _refreshRam,
                     ),
                   ],
                 ),
@@ -159,13 +184,14 @@ class _ResidentModelCardState extends State<ResidentModelCard> {
                   ),
                 if (_ram case final ram?) ...[
                   const SizedBox(height: 8),
-                  Row(
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 4,
+                    alignment: WrapAlignment.spaceBetween,
                     children: [
-                      Expanded(
-                        child: Text(
-                          '${strings.appRamUsed}: ${_formatMb(ram.appRssMb)}',
-                          style: Theme.of(context).textTheme.labelMedium,
-                        ),
+                      Text(
+                        '${strings.appRamUsed}: ${_formatMb(ram.appRssMb)}',
+                        style: Theme.of(context).textTheme.labelMedium,
                       ),
                       if (ram.deviceAvailRamMb != null)
                         Text(
@@ -175,13 +201,14 @@ class _ResidentModelCardState extends State<ResidentModelCard> {
                         ),
                     ],
                   ),
-                  if (ram.deviceTotalRamMb != null && ram.deviceTotalRamMb! > 0)
+                  if (ram.deviceTotalRamMb != null &&
+                      ram.deviceTotalRamMb! > 0 &&
+                      ram.deviceAvailRamMb != null)
                     Padding(
                       padding: const EdgeInsets.only(top: 4),
                       child: LinearProgressIndicator(
                         value:
-                            ((ram.deviceTotalRamMb! -
-                                        (ram.deviceAvailRamMb ?? 0)) /
+                            ((ram.deviceTotalRamMb! - ram.deviceAvailRamMb!) /
                                     ram.deviceTotalRamMb!)
                                 .clamp(0.0, 1.0),
                       ),
@@ -194,13 +221,15 @@ class _ResidentModelCardState extends State<ResidentModelCard> {
                   children: [
                     if (info != null)
                       OutlinedButton.icon(
-                        onPressed: canUnload ? widget.onUnload : null,
+                        onPressed: canUnload ? _handleUnload : null,
                         icon: const Icon(Icons.stop_circle_outlined, size: 18),
                         label: Text(strings.unloadFromRam),
                       ),
                     if (widget.onManage != null)
                       FilledButton.tonalIcon(
-                        onPressed: widget.busy ? null : widget.onManage,
+                        onPressed: widget.busy || loading || generating
+                            ? null
+                            : widget.onManage,
                         icon: const Icon(Icons.memory, size: 18),
                         label: Text(strings.switchInRam),
                       ),
@@ -222,6 +251,7 @@ Future<void> showMemoryManagerSheet(
   required ResidentModelRuntime runtime,
   required ArtifactStore files,
   required bool busy,
+  ValueListenable<bool>? busyListenable,
   required Future<void> Function(ChatModel model) onLoadModel,
   required Future<void> Function() onUnload,
   SystemHealthService healthService = const SystemHealthService(),
@@ -230,93 +260,174 @@ Future<void> showMemoryManagerSheet(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
-    builder: (sheetContext) {
-      final strings = AppLocalizations.of(sheetContext);
-      final installed = files.allModels.where(files.ready).toList();
-      return SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-          child: ValueListenableBuilder<ResidentModelInfo?>(
-            valueListenable: runtime.residentModel,
-            builder: (context, active, _) {
-              final loading = active?.status == ResidentModelStatus.loading;
-              final generating =
-                  busy || active?.status == ResidentModelStatus.generating;
-              return SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      strings.memoryManager,
-                      style: Theme.of(context).textTheme.titleLarge,
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      strings.activeInRamHint,
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                    const SizedBox(height: 10),
-                    ResidentModelCard(
-                      runtime: runtime,
-                      busy: generating,
-                      onUnload: onUnload,
-                      healthService: healthService,
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      strings.otherInstalledModels,
-                      style: Theme.of(context).textTheme.titleSmall,
-                    ),
-                    const SizedBox(height: 6),
-                    if (installed.isEmpty)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 12),
-                        child: Text(strings.modelRequired),
-                      )
-                    else
-                      for (final candidate in installed)
-                        ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: Icon(
-                            active?.modelId == candidate.id
-                                ? Icons.check_circle
-                                : Icons.memory_outlined,
-                            color: active?.modelId == candidate.id
-                                ? Colors.green
-                                : null,
-                          ),
-                          title: Text(candidate.label),
-                          subtitle: Text(
-                            [candidate.engine.label, candidate.edition]
-                                .nonNulls
-                                .join(' · '),
-                          ),
-                          trailing: active?.modelId == candidate.id
-                              ? OutlinedButton(
-                                  onPressed: generating || loading
-                                      ? null
-                                      : onUnload,
-                                  child: Text(strings.unloadFromRam),
-                                )
-                              : FilledButton.tonal(
-                                  onPressed: generating || loading
-                                      ? null
-                                      : () => onLoadModel(candidate),
-                                  child: Text(
-                                    active == null
-                                        ? strings.loadIntoRam
-                                        : strings.switchInRam,
-                                  ),
-                                ),
-                        ),
-                  ],
-                ),
-              );
-            },
-          ),
-        ),
-      );
-    },
+    builder: (sheetContext) => _MemoryManagerSheetBody(
+      runtime: runtime,
+      files: files,
+      initialBusy: busy,
+      busyListenable: busyListenable,
+      onLoadModel: onLoadModel,
+      onUnload: onUnload,
+      healthService: healthService,
+    ),
   );
+}
+
+class _MemoryManagerSheetBody extends StatefulWidget {
+  const _MemoryManagerSheetBody({
+    required this.runtime,
+    required this.files,
+    required this.initialBusy,
+    required this.busyListenable,
+    required this.onLoadModel,
+    required this.onUnload,
+    required this.healthService,
+  });
+
+  final ResidentModelRuntime runtime;
+  final ArtifactStore files;
+  final bool initialBusy;
+  final ValueListenable<bool>? busyListenable;
+  final Future<void> Function(ChatModel model) onLoadModel;
+  final Future<void> Function() onUnload;
+  final SystemHealthService healthService;
+
+  @override
+  State<_MemoryManagerSheetBody> createState() =>
+      _MemoryManagerSheetBodyState();
+}
+
+class _MemoryManagerSheetBodyState extends State<_MemoryManagerSheetBody> {
+  bool _actionBusy = false;
+  String? _error;
+
+  Future<void> _runAction(Future<void> Function() action) async {
+    if (_actionBusy) return;
+    final strings = AppLocalizations.of(context);
+    setState(() {
+      _actionBusy = true;
+      _error = null;
+    });
+    try {
+      await action();
+    } catch (error) {
+      if (mounted) {
+        setState(() => _error = localizedException(strings, error));
+      }
+    } finally {
+      if (mounted) setState(() => _actionBusy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final strings = AppLocalizations.of(context);
+    final listenables = <Listenable>[
+      widget.runtime.residentModel,
+      widget.files,
+      if (widget.busyListenable != null) widget.busyListenable!,
+    ];
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+        child: ListenableBuilder(
+          listenable: Listenable.merge(listenables),
+          builder: (context, _) {
+            final active = widget.runtime.residentModel.value;
+            final installed = widget.files.allModels
+                .where(widget.files.ready)
+                .toList();
+            final externalBusy =
+                widget.busyListenable?.value ?? widget.initialBusy;
+            final loading = active?.status == ResidentModelStatus.loading;
+            final generating =
+                externalBusy ||
+                _actionBusy ||
+                active?.status == ResidentModelStatus.generating;
+            return SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    strings.memoryManager,
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    strings.activeInRamHint,
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  if (_error != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      _error!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  ResidentModelCard(
+                    runtime: widget.runtime,
+                    busy: generating,
+                    onUnload: () => _runAction(widget.onUnload),
+                    healthService: widget.healthService,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    strings.otherInstalledModels,
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 6),
+                  if (installed.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      child: Text(strings.modelRequired),
+                    )
+                  else
+                    for (final candidate in installed)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(
+                          active?.modelId == candidate.id
+                              ? Icons.check_circle
+                              : Icons.memory_outlined,
+                          color: active?.modelId == candidate.id
+                              ? Colors.green
+                              : null,
+                        ),
+                        title: Text(candidate.label),
+                        subtitle: Text(
+                          [candidate.engine.label, candidate.edition]
+                              .nonNulls
+                              .join(' · '),
+                        ),
+                        trailing: active?.modelId == candidate.id
+                            ? OutlinedButton(
+                                onPressed: generating || loading
+                                    ? null
+                                    : () => _runAction(widget.onUnload),
+                                child: Text(strings.unloadFromRam),
+                              )
+                            : FilledButton.tonal(
+                                onPressed: generating || loading
+                                    ? null
+                                    : () => _runAction(
+                                        () => widget.onLoadModel(candidate),
+                                      ),
+                                child: Text(
+                                  active == null
+                                      ? strings.loadIntoRam
+                                      : strings.switchInRam,
+                                ),
+                              ),
+                      ),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
 }

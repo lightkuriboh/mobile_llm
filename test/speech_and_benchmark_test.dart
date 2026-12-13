@@ -317,7 +317,7 @@ void main() {
           'appSigningCertSha256': 'abc',
           'certificateChainLength': 2,
           'leafCertSha256': 'leaf',
-          'challengeNonce': 'n',
+          'challengeNonce': (call.arguments as Map?)?['nonce'] ?? 'n',
           'hardwareBacked': false,
           'timestampMs': 1,
         };

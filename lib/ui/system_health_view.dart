@@ -4,10 +4,12 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../application/app_log.dart';
 import '../data/catalog.dart';
 import '../data/chat_store.dart';
 import '../inference/system_health.dart';
 import '../l10n/app_localizations.dart';
+import 'localized_problem.dart';
 
 /// Post-inference system health overtime visualizer.
 ///
@@ -50,24 +52,49 @@ class _SystemHealthViewState extends State<SystemHealthView> {
 
   /// `null` means combined timeline across all turns in this chat.
   int? _selectedTurnIndex;
+  List<ChatHealthTurn>? _cachedTurnsSource;
+  int? _cachedTurnSelection;
+  ({
+    List<HealthSample> samples,
+    List<HealthSample?> segmented,
+    HealthSummary? summary,
+    double ramMax,
+  })? _cachedDerived;
 
   String _modelLabel(String id) =>
       widget.models.where((m) => m.id == id).firstOrNull?.label ?? id;
 
-  List<HealthSample> _samplesForSelection(List<ChatHealthTurn> turns) {
+  ({
+    List<HealthSample> samples,
+    List<HealthSample?> segmented,
+    HealthSummary? summary,
+    double ramMax,
+  }) _derive(List<ChatHealthTurn> turns) {
+    if (identical(_cachedTurnsSource, turns) &&
+        _cachedTurnSelection == _selectedTurnIndex &&
+        _cachedDerived != null) {
+      return _cachedDerived!;
+    }
+    final samples = <HealthSample>[];
+    final segmented = <HealthSample?>[];
     if (_selectedTurnIndex != null &&
         _selectedTurnIndex! >= 0 &&
         _selectedTurnIndex! < turns.length) {
-      return turns[_selectedTurnIndex!].run.healthSamples;
-    }
-    final combined = <HealthSample>[];
-    var offsetMs = 0;
-    for (final turn in turns) {
-      final list = turn.run.healthSamples;
-      if (list.isEmpty) continue;
-      for (final s in list) {
-        combined.add(
-          HealthSample(
+      final list = turns[_selectedTurnIndex!].run.healthSamples;
+      samples.addAll(list);
+      segmented.addAll(list);
+    } else {
+      var offsetMs = 0;
+      for (final turn in turns) {
+        final list = turn.run.healthSamples;
+        if (list.isEmpty) continue;
+        if (segmented.isNotEmpty) {
+          // Break polyline segments between separate turns rather than drawing
+          // an artificial bridge across idle gaps.
+          segmented.add(null);
+        }
+        for (final s in list) {
+          final shifted = HealthSample(
             tMs: offsetMs + s.tMs,
             appRssMb: s.appRssMb,
             peakRssMb: s.peakRssMb,
@@ -81,12 +108,34 @@ class _SystemHealthViewState extends State<SystemHealthView> {
             pixelTpuDetected: s.pixelTpuDetected,
             thermalStatus: s.thermalStatus,
             batteryTempC: s.batteryTempC,
-          ),
-        );
+          );
+          samples.add(shifted);
+          segmented.add(shifted);
+        }
+        offsetMs += math.max(list.last.tMs, 500) + 500;
       }
-      offsetMs += math.max(list.last.tMs, 500) + 500;
     }
-    return combined;
+    final summary = HealthSummary.of(samples);
+    final ramMax = summary == null
+        ? 100.0
+        : math.max(
+            summary.deviceTotalRamMb ?? 0,
+            math.max(
+              summary.peakAppRssMb * 1.2,
+              samples
+                      .map((s) => s.deviceAvailRamMb ?? 0)
+                      .fold<double>(0, math.max) *
+                  1.15,
+            ),
+          );
+    _cachedTurnsSource = turns;
+    _cachedTurnSelection = _selectedTurnIndex;
+    return _cachedDerived = (
+      samples: samples,
+      segmented: segmented,
+      summary: summary,
+      ramMax: math.max(ramMax, 100.0),
+    );
   }
 
   Future<void> _copyJson(List<ChatHealthTurn> turns) async {
@@ -134,7 +183,9 @@ class _SystemHealthViewState extends State<SystemHealthView> {
           FutureBuilder<List<ChatHealthTurn>>(
             future: _turnsFuture,
             builder: (context, snap) {
-              final data = snap.data;
+              final data = snap.data
+                  ?.where((t) => t.run.healthSamples.isNotEmpty)
+                  .toList();
               if (data == null || data.isEmpty) return const SizedBox.shrink();
               return IconButton(
                 tooltip: strings.exportJson,
@@ -149,7 +200,15 @@ class _SystemHealthViewState extends State<SystemHealthView> {
         future: _turnsFuture,
         builder: (context, snapshot) {
           if (snapshot.hasError) {
-            return Center(child: Text(strings.unexpectedError));
+            appLog(
+              'health_view',
+              'Failed loading system health history',
+              error: snapshot.error,
+              stackTrace: snapshot.stackTrace,
+            );
+            return Center(
+              child: Text(localizedException(strings, snapshot.error!)),
+            );
           }
           if (!snapshot.hasData) {
             return const Center(child: CircularProgressIndicator());
@@ -168,8 +227,10 @@ class _SystemHealthViewState extends State<SystemHealthView> {
               ),
             );
           }
-          final samples = _samplesForSelection(turns);
-          final summary = HealthSummary.of(samples);
+          final derived = _derive(turns);
+          final samples = derived.samples;
+          final segmented = derived.segmented;
+          final summary = derived.summary;
           if (summary == null) {
             return Center(child: Text(strings.noHealthData));
           }
@@ -177,21 +238,14 @@ class _SystemHealthViewState extends State<SystemHealthView> {
               summary.isGooglePixel ||
               summary.pixelTpuDetected ||
               summary.hasTpu;
-          final selectedTurn =
-              _selectedTurnIndex != null && _selectedTurnIndex! < turns.length
-              ? turns[_selectedTurnIndex!]
-              : null;
+          final selectedTurn = turns.length == 1
+              ? turns.single
+              : (_selectedTurnIndex != null &&
+                      _selectedTurnIndex! < turns.length
+                  ? turns[_selectedTurnIndex!]
+                  : null);
 
-          final ramMax = math.max(
-            summary.deviceTotalRamMb ?? 0,
-            math.max(
-              summary.peakAppRssMb * 1.2,
-              samples
-                      .map((s) => s.deviceAvailRamMb ?? 0)
-                      .fold<double>(0, math.max) *
-                  1.15,
-            ),
-          );
+          final ramMax = derived.ramMax;
 
           return ListView(
             padding: const EdgeInsets.all(16),
@@ -248,58 +302,71 @@ class _SystemHealthViewState extends State<SystemHealthView> {
                   ),
                 ),
               const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  _MetricTile(
-                    label: strings.appRamUsed,
-                    value: _fmtRam(summary.peakAppRssMb),
-                    detail: 'Avg ${_fmtRam(summary.avgAppRssMb)}',
-                    accent: colors.primary,
-                  ),
-                  _MetricTile(
-                    label: strings.deviceRamFree,
-                    value: _fmtRam(summary.minDeviceAvailRamMb),
-                    detail: summary.deviceTotalRamMb != null
-                        ? 'Total ${_fmtRam(summary.deviceTotalRamMb)}'
-                        : '—',
-                    accent: Colors.blue,
-                  ),
-                  _MetricTile(
-                    label: 'CPU',
-                    value: _fmtPct(summary.peakCpuPercent),
-                    detail: 'Avg ${_fmtPct(summary.avgCpuPercent)}',
-                    accent: Colors.teal,
-                  ),
-                  _MetricTile(
-                    label: 'GPU',
-                    value: _fmtPct(summary.peakGpuPercent),
-                    detail: summary.hasGpu
-                        ? 'Avg ${_fmtPct(summary.avgGpuPercent)}'
-                        : strings.unavailableMetric,
-                    accent: Colors.deepPurple,
-                  ),
-                  if (showPixelTpu)
-                    _MetricTile(
-                      label: strings.pixelTpuLabel,
-                      value: _fmtPct(summary.peakTpuPercent),
-                      detail: summary.hasTpu
-                          ? 'Avg ${_fmtPct(summary.avgTpuPercent)}'
-                          : strings.unavailableMetric,
-                      accent: Colors.deepOrange,
-                    ),
-                  if (summary.peakTempC != null ||
-                      summary.lastThermalStatus != null)
-                    _MetricTile(
-                      label: 'Thermal',
-                      value: summary.peakTempC != null
-                          ? '${summary.peakTempC!.toStringAsFixed(1)}°C'
-                          : (summary.lastThermalStatus ?? '—'),
-                      detail: summary.lastThermalStatus ?? '',
-                      accent: Colors.amber.shade800,
-                    ),
-                ],
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final tileWidth = constraints.maxWidth >= 340
+                      ? math.min(180.0, (constraints.maxWidth - 8) / 2)
+                      : constraints.maxWidth;
+                  return Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      _MetricTile(
+                        width: tileWidth,
+                        label: strings.appRamUsed,
+                        value: _fmtRam(summary.peakAppRssMb),
+                        detail: 'Avg ${_fmtRam(summary.avgAppRssMb)}',
+                        accent: colors.primary,
+                      ),
+                      _MetricTile(
+                        width: tileWidth,
+                        label: strings.deviceRamFree,
+                        value: _fmtRam(summary.minDeviceAvailRamMb),
+                        detail: summary.deviceTotalRamMb != null
+                            ? 'Total ${_fmtRam(summary.deviceTotalRamMb)}'
+                            : '—',
+                        accent: Colors.blue,
+                      ),
+                      _MetricTile(
+                        width: tileWidth,
+                        label: 'CPU',
+                        value: _fmtPct(summary.peakCpuPercent),
+                        detail: 'Avg ${_fmtPct(summary.avgCpuPercent)}',
+                        accent: Colors.teal,
+                      ),
+                      _MetricTile(
+                        width: tileWidth,
+                        label: 'GPU',
+                        value: _fmtPct(summary.peakGpuPercent),
+                        detail: summary.hasGpu
+                            ? 'Avg ${_fmtPct(summary.avgGpuPercent)}'
+                            : strings.unavailableMetric,
+                        accent: Colors.deepPurple,
+                      ),
+                      if (showPixelTpu)
+                        _MetricTile(
+                          width: tileWidth,
+                          label: strings.pixelTpuLabel,
+                          value: _fmtPct(summary.peakTpuPercent),
+                          detail: summary.hasTpu
+                              ? 'Avg ${_fmtPct(summary.avgTpuPercent)}'
+                              : strings.unavailableMetric,
+                          accent: Colors.deepOrange,
+                        ),
+                      if (summary.peakTempC != null ||
+                          summary.lastThermalStatus != null)
+                        _MetricTile(
+                          width: tileWidth,
+                          label: 'Thermal',
+                          value: summary.peakTempC != null
+                              ? '${summary.peakTempC!.toStringAsFixed(1)}°C'
+                              : (summary.lastThermalStatus ?? '—'),
+                          detail: summary.lastThermalStatus ?? '',
+                          accent: Colors.amber.shade800,
+                        ),
+                    ],
+                  );
+                },
               ),
               const SizedBox(height: 16),
               _ChartCard(
@@ -310,7 +377,8 @@ class _SystemHealthViewState extends State<SystemHealthView> {
                     color: colors.primary,
                     fill: true,
                     points: [
-                      for (final s in samples) (s.tMs / 1000.0, s.appRssMb),
+                      for (final s in segmented)
+                        s == null ? null : (s.tMs / 1000.0, s.appRssMb),
                     ],
                   ),
                   if (samples.any((s) => s.deviceAvailRamMb != null))
@@ -318,13 +386,15 @@ class _SystemHealthViewState extends State<SystemHealthView> {
                       label: strings.deviceRamFree,
                       color: Colors.blue,
                       points: [
-                        for (final s in samples)
-                          if (s.deviceAvailRamMb != null)
+                        for (final s in segmented)
+                          if (s == null)
+                            null
+                          else if (s.deviceAvailRamMb != null)
                             (s.tMs / 1000.0, s.deviceAvailRamMb!),
                       ],
                     ),
                 ],
-                maxY: math.max(ramMax, 100),
+                maxY: ramMax,
                 yUnit: 'MB',
               ),
               const SizedBox(height: 12),
@@ -336,8 +406,10 @@ class _SystemHealthViewState extends State<SystemHealthView> {
                     color: Colors.teal,
                     fill: true,
                     points: [
-                      for (final s in samples)
-                        if (s.cpuPercent != null)
+                      for (final s in segmented)
+                        if (s == null)
+                          null
+                        else if (s.cpuPercent != null)
                           (s.tMs / 1000.0, s.cpuPercent!),
                     ],
                   ),
@@ -346,8 +418,10 @@ class _SystemHealthViewState extends State<SystemHealthView> {
                       label: 'GPU %',
                       color: Colors.deepPurple,
                       points: [
-                        for (final s in samples)
-                          if (s.gpuPercent != null)
+                        for (final s in segmented)
+                          if (s == null)
+                            null
+                          else if (s.gpuPercent != null)
                             (s.tMs / 1000.0, s.gpuPercent!),
                       ],
                     ),
@@ -356,8 +430,10 @@ class _SystemHealthViewState extends State<SystemHealthView> {
                       label: '${strings.pixelTpuLabel} %',
                       color: Colors.deepOrange,
                       points: [
-                        for (final s in samples)
-                          if (s.tpuPercent != null)
+                        for (final s in segmented)
+                          if (s == null)
+                            null
+                          else if (s.tpuPercent != null)
                             (s.tMs / 1000.0, s.tpuPercent!),
                       ],
                     ),
@@ -378,19 +454,21 @@ class _SystemHealthViewState extends State<SystemHealthView> {
 
 class _MetricTile extends StatelessWidget {
   const _MetricTile({
+    required this.width,
     required this.label,
     required this.value,
     required this.detail,
     required this.accent,
   });
 
+  final double width;
   final String label, value, detail;
   final Color accent;
 
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      width: 156,
+      width: width,
       child: Card(
         margin: EdgeInsets.zero,
         child: Padding(
@@ -450,7 +528,7 @@ class _ChartSeries {
 
   final String label;
   final Color color;
-  final List<(double x, double y)> points;
+  final List<(double x, double y)?> points;
   final bool fill;
 }
 
@@ -506,13 +584,15 @@ class _ChartCard extends StatelessWidget {
             SizedBox(
               height: 170,
               width: double.infinity,
-              child: CustomPaint(
-                painter: _OvertimeChartPainter(
-                  series: series,
-                  maxY: maxY,
-                  yUnit: yUnit,
-                  gridColor: colors.outlineVariant,
-                  labelColor: colors.onSurfaceVariant,
+              child: RepaintBoundary(
+                child: CustomPaint(
+                  painter: _OvertimeChartPainter(
+                    series: series,
+                    maxY: maxY,
+                    yUnit: yUnit,
+                    gridColor: colors.outlineVariant,
+                    labelColor: colors.onSurfaceVariant,
+                  ),
                 ),
               ),
             ),
@@ -559,7 +639,7 @@ class _OvertimeChartPainter extends CustomPainter {
     var maxX = 1.0;
     for (final s in series) {
       for (final p in s.points) {
-        if (p.$1 > maxX) maxX = p.$1;
+        if (p != null && p.$1 > maxX) maxX = p.$1;
       }
     }
 
@@ -581,12 +661,13 @@ class _OvertimeChartPainter extends CustomPainter {
           ? '${value.round()}%'
           : value >= 1024
           ? '${(value / 1024).toStringAsFixed(1)}G'
-          : '${value.round()}';
+          : '${value.round()}M';
       final tp = TextPainter(
         text: TextSpan(text: labelText, style: textStyle),
         textDirection: TextDirection.ltr,
       )..layout();
       tp.paint(canvas, Offset(leftPad - tp.width - 6, y - tp.height / 2));
+      tp.dispose();
     }
 
     // X-axis start/mid/end time labels.
@@ -597,8 +678,10 @@ class _OvertimeChartPainter extends CustomPainter {
         text: TextSpan(text: '${secs.toStringAsFixed(1)}s', style: textStyle),
         textDirection: TextDirection.ltr,
       )..layout();
-      final dx = (x - tp.width / 2).clamp(0.0, size.width - tp.width);
+      final maxDx = math.max(0.0, size.width - tp.width);
+      final dx = (x - tp.width / 2).clamp(0.0, maxDx);
       tp.paint(canvas, Offset(dx, topPad + chartH + 5));
+      tp.dispose();
     }
 
     for (final s in series) {
@@ -609,45 +692,65 @@ class _OvertimeChartPainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeCap = StrokeCap.round
         ..strokeJoin = StrokeJoin.round;
+      final dotPaint = Paint()..color = s.color;
+      final fillPaint = s.fill
+          ? (Paint()..color = s.color.withValues(alpha: 0.14))
+          : null;
 
-      final linePath = Path();
-      final fillPath = Path();
-      for (var i = 0; i < s.points.length; i++) {
-        final p = s.points[i];
-        final x = leftPad + (p.$1 / maxX).clamp(0.0, 1.0) * chartW;
-        final y = topPad + (1 - (p.$2 / maxY).clamp(0.0, 1.0)) * chartH;
-        if (i == 0) {
-          linePath.moveTo(x, y);
-          fillPath.moveTo(x, topPad + chartH);
-          fillPath.lineTo(x, y);
+      // Split on null gaps (e.g., between distinct chat turns) so no fake
+      // diagonal line bridges separate turns.
+      var segment = <(double, double)>[];
+      void flushSegment() {
+        if (segment.isEmpty) return;
+        if (segment.length == 1) {
+          final p = segment.first;
+          final x = leftPad + (p.$1 / maxX).clamp(0.0, 1.0) * chartW;
+          final y = topPad + (1 - (p.$2 / maxY).clamp(0.0, 1.0)) * chartH;
+          canvas.drawCircle(Offset(x, y), 3.5, dotPaint);
         } else {
-          linePath.lineTo(x, y);
-          fillPath.lineTo(x, y);
+          final linePath = Path();
+          final fillPath = s.fill ? Path() : null;
+          for (var i = 0; i < segment.length; i++) {
+            final p = segment[i];
+            final x = leftPad + (p.$1 / maxX).clamp(0.0, 1.0) * chartW;
+            final y = topPad + (1 - (p.$2 / maxY).clamp(0.0, 1.0)) * chartH;
+            if (i == 0) {
+              linePath.moveTo(x, y);
+              fillPath?.moveTo(x, topPad + chartH);
+              fillPath?.lineTo(x, y);
+            } else {
+              linePath.lineTo(x, y);
+              fillPath?.lineTo(x, y);
+            }
+          }
+          if (fillPath != null && fillPaint != null) {
+            final last = segment.last;
+            final lastX = leftPad + (last.$1 / maxX).clamp(0.0, 1.0) * chartW;
+            fillPath.lineTo(lastX, topPad + chartH);
+            fillPath.close();
+            canvas.drawPath(fillPath, fillPaint);
+          }
+          canvas.drawPath(linePath, stroke);
         }
+        segment = [];
       }
 
-      if (s.points.length == 1) {
-        final p = s.points.first;
-        final x = leftPad + (p.$1 / maxX).clamp(0.0, 1.0) * chartW;
-        final y = topPad + (1 - (p.$2 / maxY).clamp(0.0, 1.0)) * chartH;
-        canvas.drawCircle(Offset(x, y), 3.5, Paint()..color = s.color);
-      } else {
-        if (s.fill) {
-          final last = s.points.last;
-          final lastX = leftPad + (last.$1 / maxX).clamp(0.0, 1.0) * chartW;
-          fillPath.lineTo(lastX, topPad + chartH);
-          fillPath.close();
-          canvas.drawPath(
-            fillPath,
-            Paint()..color = s.color.withValues(alpha: 0.14),
-          );
+      for (final p in s.points) {
+        if (p == null) {
+          flushSegment();
+        } else {
+          segment.add(p);
         }
-        canvas.drawPath(linePath, stroke);
       }
+      flushSegment();
     }
   }
 
   @override
   bool shouldRepaint(covariant _OvertimeChartPainter oldDelegate) =>
-      oldDelegate.series != series || oldDelegate.maxY != maxY;
+      oldDelegate.series != series ||
+      oldDelegate.maxY != maxY ||
+      oldDelegate.yUnit != yUnit ||
+      oldDelegate.gridColor != gridColor ||
+      oldDelegate.labelColor != labelColor;
 }

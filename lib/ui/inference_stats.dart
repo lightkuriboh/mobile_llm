@@ -4,10 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 
+import '../application/app_log.dart';
 import '../data/catalog.dart';
 import '../data/chat_store.dart';
 import '../inference/metrics.dart';
 import '../l10n/app_localizations.dart';
+import 'localized_problem.dart';
 import 'system_health_view.dart';
 
 class InferenceStatsView extends StatefulWidget {
@@ -28,30 +30,110 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
   StatsGroup? group;
   MtpFilter mtpFilter = MtpFilter.all;
 
+  String? _fmtLocale;
+  NumberFormat? _numberFmt;
+  DateFormat? _dateFmt;
+
+  List<InferenceRun>? _cachedSource;
+  MtpFilter? _cachedFilter;
+  StatsGroup? _cachedGroup;
+  List<InferenceRun> _cachedFiltered = const [];
+  Map<String, List<InferenceRun>>? _cachedGroups;
+  Map<String, Map<InferenceMeasure, MetricSummary?>> _cachedSummaries =
+      const {};
+
+  static const _maxPrettyJsonChars = 250000;
+
+  void _ensureFormatters(String locale) {
+    if (_fmtLocale == locale && _numberFmt != null && _dateFmt != null) return;
+    _fmtLocale = locale;
+    _numberFmt = NumberFormat('0.##', locale);
+    _dateFmt = DateFormat.yMMMd(locale).add_jm();
+  }
+
+  void _ensureDerived(List<InferenceRun> source) {
+    if (identical(_cachedSource, source) &&
+        _cachedFilter == mtpFilter &&
+        _cachedGroup == group) {
+      return;
+    }
+    _cachedSource = source;
+    _cachedFilter = mtpFilter;
+    _cachedGroup = group;
+    _cachedFiltered = source.where(mtpFilter.includes).toList();
+    _cachedGroups = group?.group(_cachedFiltered);
+    if (_cachedGroups case final groups?) {
+      _cachedSummaries = {
+        for (final entry in groups.entries)
+          entry.key: {
+            for (final measure in InferenceMeasure.values)
+              measure: MetricSummary.of(entry.value.map(measure.read)),
+          },
+      };
+    } else {
+      _cachedSummaries = const {};
+    }
+  }
+
+  String _shortLora(String id) {
+    final plus = id.indexOf('+');
+    if (plus > 0) {
+      final base = id.substring(0, plus);
+      final suffix = id.substring(plus);
+      return '${base.substring(0, base.length.clamp(0, 8))}$suffix';
+    }
+    return id.substring(0, id.length.clamp(0, 8));
+  }
+
   String modelLabel(String id) =>
       widget.models.where((model) => model.id == id).firstOrNull?.label ?? id;
   String engineLabel(String id) =>
       InferenceEngine.values.asNameMap()[id]?.label ?? id;
 
   Future<void> _export(List<InferenceRun> data, {required bool csv}) async {
-    final text = csv
-        ? [InferenceRun.csvHeader, for (final r in data) r.toCsvRow()].join('\n')
-        : const JsonEncoder.withIndent(
-            '  ',
-          ).convert([for (final r in data) r.toJson()]);
-    await Clipboard.setData(ClipboardData(text: text));
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(AppLocalizations.of(context).copiedReport)),
+    final strings = AppLocalizations.of(context);
+    final filtered = data.where(mtpFilter.includes).toList();
+    String text;
+    if (csv) {
+      text = [
+        InferenceRun.csvHeader,
+        for (final r in filtered) r.toCsvRow(),
+      ].join('\n');
+    } else {
+      final rawJson = [for (final r in filtered) r.toJson()];
+      final compact = jsonEncode(rawJson);
+      text = compact.length > _maxPrettyJsonChars
+          ? compact
+          : const JsonEncoder.withIndent('  ').convert(rawJson);
+    }
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(strings.copiedReport)));
+      }
+    } catch (error, stackTrace) {
+      appLog(
+        'stats',
+        'Clipboard export failed',
+        error: error,
+        stackTrace: stackTrace,
       );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(localizedException(strings, error))),
+        );
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final strings = AppLocalizations.of(context);
-    final number = NumberFormat('0.##', strings.localeName);
-    final date = DateFormat.yMMMd(strings.localeName).add_jm();
+    _ensureFormatters(strings.localeName);
+    final number = _numberFmt!;
+    final date = _dateFmt!;
     String amount(num? value) => value == null ? '—' : number.format(value);
     String label(InferenceMeasure measure) => switch (measure) {
       InferenceMeasure.elapsed => strings.totalTime,
@@ -86,7 +168,7 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
           FutureBuilder(
             future: runs,
             builder: (context, snap) {
-              final list = snap.data;
+              final list = snap.data?.where(mtpFilter.includes).toList();
               if (list == null || list.isEmpty) return const SizedBox.shrink();
               return PopupMenuButton<String>(
                 tooltip: strings.exportJson,
@@ -105,14 +187,23 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
         future: runs,
         builder: (context, snapshot) {
           if (snapshot.hasError) {
-            return Center(child: Text(strings.unexpectedError));
+            appLog(
+              'stats',
+              'Failed loading inference stats',
+              error: snapshot.error,
+              stackTrace: snapshot.stackTrace,
+            );
+            return Center(
+              child: Text(localizedException(strings, snapshot.error!)),
+            );
           }
           if (!snapshot.hasData) {
             return const Center(child: CircularProgressIndicator());
           }
-          final data = snapshot.requireData.where(mtpFilter.includes).toList();
+          _ensureDerived(snapshot.requireData);
+          final data = _cachedFiltered;
           final selectedGroup = group;
-          final groups = selectedGroup?.group(data);
+          final groups = _cachedGroups;
           return Column(
             children: [
               Padding(
@@ -174,7 +265,7 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
                                         : MtpFilter.disabled,
                                   ),
                                 if (run.loraId != null)
-                                  'LoRA:${run.loraId!.substring(0, run.loraId!.length.clamp(0, 8))}',
+                                  'LoRA:${_shortLora(run.loraId!)}',
                                 date.format(run.startedAt),
                               ].join(' · '),
                             ),
@@ -302,9 +393,8 @@ class _InferenceStatsViewState extends State<InferenceStatsView> {
                                             in InferenceMeasure.values)
                                           _summaryRow(
                                             label(measure),
-                                            MetricSummary.of(
-                                              entry.value.map(measure.read),
-                                            ),
+                                            _cachedSummaries[entry
+                                                .key]?[measure],
                                             amount,
                                           ),
                                       ],

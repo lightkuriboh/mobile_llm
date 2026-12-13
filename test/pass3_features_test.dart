@@ -619,7 +619,7 @@ Plain __underlined bold__.''';
 
       await tester.enterText(find.byType(EditableText).last, '**User** `prompt`');
       await tester.runAsync(() => tester.tap(find.byTooltip('Send')));
-      await _settleRealAsync(tester, waitFor: find.byType(FormattedMessageText));
+      await _settleRealAsync(tester, waitFor: find.byTooltip('Speak reply'));
 
       // Both user input and assistant output render with FormattedMessageText.
       expect(find.byType(FormattedMessageText), findsNWidgets(2));

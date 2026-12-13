@@ -440,7 +440,7 @@ void main() {
         isA<AppProblem>().having((e) => e.code, 'code', Problem.promptTooLong),
       ),
     );
-    expect(drivers.last.disposes, 1);
+    expect(drivers.last.disposes, 0);
 
     // Cancel during active stream.
     final pending = runtime
@@ -451,5 +451,7 @@ void main() {
     await runtime.stop();
     await pending;
     expect(drivers.last.cancels, greaterThanOrEqualTo(0));
+    await runtime.release();
+    expect(drivers.last.disposes, 1);
   });
 }

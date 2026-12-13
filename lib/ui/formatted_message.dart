@@ -1,5 +1,12 @@
 import 'package:flutter/material.dart';
 
+final _headingRe = RegExp(r'^(\s*)(#{1,6})\s+(.*)$');
+final _bulletRe = RegExp(r'^(\s*)[-*+]\s+(.*)$');
+final _thinkTagRe = RegExp(r'</?think>');
+final _inlineTokenRe = RegExp(
+  r'`([^`]+)`|\*\*(.+?)\*\*|__(.+?)__|~~(.+?)~~|(?<!\*)\*([^*]+)\*(?!\*)',
+);
+
 /// Produces the clean, human-readable text matching how [buildFormattedMessageSpan]
 /// displays [raw] (stripping Markdown syntax markers, code-fence delimiters,
 /// and `<think>` tags while preserving readable structure).
@@ -22,18 +29,18 @@ String formattedPlainText(String raw) {
     if (trimmed == '<think>' || trimmed == '</think>') {
       continue;
     }
-    final cleanedLine = line
-        .replaceAll('<think>', '')
-        .replaceAll('</think>', '');
+    final cleanedLine = line.replaceAll(_thinkTagRe, '');
 
-    final headingMatch = RegExp(r'^(\s*)#{1,6}\s+(.*)$').firstMatch(cleanedLine);
+    final headingMatch = _headingRe.firstMatch(cleanedLine);
     if (headingMatch != null) {
-      out.add(_stripInlineMarkdown(headingMatch.group(2)!));
+      out.add(_stripInlineMarkdown(headingMatch.group(3)!));
       continue;
     }
-    final bulletMatch = RegExp(r'^(\s*)[-*+]\s+(.*)$').firstMatch(cleanedLine);
+    final bulletMatch = _bulletRe.firstMatch(cleanedLine);
     if (bulletMatch != null) {
-      out.add('${bulletMatch.group(1)}• ${_stripInlineMarkdown(bulletMatch.group(2)!)}');
+      out.add(
+        '${bulletMatch.group(1)}• ${_stripInlineMarkdown(bulletMatch.group(2)!)}',
+      );
       continue;
     }
     out.add(_stripInlineMarkdown(cleanedLine));
@@ -43,24 +50,13 @@ String formattedPlainText(String raw) {
 }
 
 String _stripInlineMarkdown(String text) {
-  var result = text;
-  result = result.replaceAllMapped(
-    RegExp(r'`([^`]+)`'),
-    (m) => m.group(1)!,
-  );
-  result = result.replaceAllMapped(
-    RegExp(r'\*\*(.+?)\*\*|__(.+?)__'),
-    (m) => (m.group(1) ?? m.group(2))!,
-  );
-  result = result.replaceAllMapped(
-    RegExp(r'~~(.+?)~~'),
-    (m) => m.group(1)!,
-  );
-  result = result.replaceAllMapped(
-    RegExp(r'(?<!\*)\*([^*]+)\*(?!\*)|(?<!_)_([^_]+)_(?!_)'),
-    (m) => (m.group(1) ?? m.group(2))!,
-  );
-  return result;
+  return text.replaceAllMapped(_inlineTokenRe, (match) {
+    for (var i = 1; i <= 5; i++) {
+      final group = match.group(i);
+      if (group != null) return group;
+    }
+    return match.group(0)!;
+  });
 }
 
 /// Builds a rich, selectable [TextSpan] rendering Markdown formatting
@@ -111,7 +107,12 @@ TextSpan buildFormattedMessageSpan(
     }
 
     if (inCodeFence) {
-      children.add(TextSpan(text: '$line$suffix', style: codeStyle));
+      if (line.isNotEmpty) {
+        children.add(TextSpan(text: line, style: codeStyle));
+      }
+      if (suffix.isNotEmpty) {
+        children.add(TextSpan(text: suffix, style: baseStyle));
+      }
       continue;
     }
 
@@ -124,19 +125,38 @@ TextSpan buildFormattedMessageSpan(
       continue;
     }
 
-    var effective = line;
-    if (effective.contains('<think>')) {
-      inThinking = true;
-      effective = effective.replaceAll('<think>', '');
-    }
-    final closingThink = effective.contains('</think>');
-    if (closingThink) {
-      effective = effective.replaceAll('</think>', '');
+    if (line.contains('<think>') || line.contains('</think>')) {
+      var cursor = 0;
+      for (final m in _thinkTagRe.allMatches(line)) {
+        if (m.start > cursor) {
+          final seg = line.substring(cursor, m.start);
+          children.addAll(
+            _parseInlineSpans(
+              seg,
+              inThinking ? thinkStyle : baseStyle,
+              colorScheme,
+            ),
+          );
+        }
+        inThinking = m.group(0) == '<think>';
+        cursor = m.end;
+      }
+      final tail = line.substring(cursor);
+      if (tail.isNotEmpty || suffix.isNotEmpty) {
+        children.addAll(
+          _parseInlineSpans(
+            '$tail$suffix',
+            inThinking ? thinkStyle : baseStyle,
+            colorScheme,
+          ),
+        );
+      }
+      continue;
     }
 
     final lineBase = inThinking ? thinkStyle : baseStyle;
 
-    final heading = RegExp(r'^(\s*)(#{1,6})\s+(.*)$').firstMatch(effective);
+    final heading = _headingRe.firstMatch(line);
     if (heading != null) {
       final level = heading.group(2)!.length;
       final scale = switch (level) {
@@ -155,11 +175,10 @@ TextSpan buildFormattedMessageSpan(
           colorScheme,
         ),
       );
-      if (closingThink) inThinking = false;
       continue;
     }
 
-    final bullet = RegExp(r'^(\s*)[-*+]\s+(.*)$').firstMatch(effective);
+    final bullet = _bulletRe.firstMatch(line);
     if (bullet != null) {
       children.add(TextSpan(text: '${bullet.group(1)}• ', style: lineBase));
       children.addAll(
@@ -169,22 +188,14 @@ TextSpan buildFormattedMessageSpan(
           colorScheme,
         ),
       );
-      if (closingThink) inThinking = false;
       continue;
     }
 
-    children.addAll(
-      _parseInlineSpans('$effective$suffix', lineBase, colorScheme),
-    );
-    if (closingThink) inThinking = false;
+    children.addAll(_parseInlineSpans('$line$suffix', lineBase, colorScheme));
   }
 
   return TextSpan(style: baseStyle, children: children);
 }
-
-final _inlineTokenRe = RegExp(
-  r'`([^`]+)`|\*\*(.+?)\*\*|__(.+?)__|~~(.+?)~~|(?<!\*)\*([^*]+)\*(?!\*)',
-);
 
 List<InlineSpan> _parseInlineSpans(
   String text,
@@ -240,27 +251,35 @@ List<InlineSpan> _parseInlineSpans(
   return spans;
 }
 
-/// Selectable formatted message widget used for both user input and model output.
+/// Formatted message widget used for both user input and model output.
+///
+/// Set [selectable] to `false` when already enclosed in a shared
+/// [SelectionArea] (such as the chat transcript) to avoid allocating a heavy
+/// `EditableText`/`FocusNode` per message bubble.
 class FormattedMessageText extends StatelessWidget {
   const FormattedMessageText(
     this.raw, {
     super.key,
     this.style,
+    this.selectable = true,
   });
 
   final String raw;
   final TextStyle? style;
+  final bool selectable;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final base = style ?? theme.textTheme.bodyMedium ?? const TextStyle();
-    return SelectableText.rich(
-      buildFormattedMessageSpan(
-        raw,
-        baseStyle: base,
-        colorScheme: theme.colorScheme,
-      ),
+    final span = buildFormattedMessageSpan(
+      raw,
+      baseStyle: base,
+      colorScheme: theme.colorScheme,
     );
+    if (!selectable) {
+      return Text.rich(span);
+    }
+    return SelectableText.rich(span);
   }
 }

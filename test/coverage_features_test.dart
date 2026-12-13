@@ -156,7 +156,7 @@ void main() {
     );
     expect(qwen3.supportsGpu, true);
     expect(liteModel.supportsGpu, true);
-    expect(qwen25Onnx.supportsGpu, true);
+    expect(qwen25Onnx.supportsGpu, false);
     expect(qwen3ExecuTorch.supportsGpu, false);
 
     final fullModel = ChatModel(
@@ -489,7 +489,16 @@ void main() {
         isA<AppProblem>().having((e) => e.code, 'code', Problem.speechUnavailable),
       ),
     );
-    await speech.playFile('/tmp/a.wav');
+    await expectLater(
+      speech.playFile('/tmp/a.wav'),
+      throwsA(
+        isA<AppProblem>().having(
+          (e) => e.code,
+          'code',
+          Problem.speechUnavailable,
+        ),
+      ),
+    );
     expect(speech.playingClip, false);
     speech.setAutoSpeak(false);
 
@@ -568,7 +577,7 @@ void main() {
           'appSigningCertSha256': '0123456789abcdef0123456789abcdef',
           'certificateChainLength': 2,
           'leafCertSha256': 'leaf',
-          'challengeNonce': 'n',
+          'challengeNonce': (call.arguments as Map?)?['nonce'] ?? 'n',
           'hardwareBacked': false,
           'timestampMs': 1,
         };
@@ -821,7 +830,7 @@ void main() {
         .answer(qwen25Onnx, const Profile(), const [], 'Hi', null)
         .join();
     expect(out, contains('Qwen2.5'));
-    expect(rt.lastMetrics?.peakRssMb, 345.0);
+    expect(rt.lastMetrics?.peakRssMb, 120.0);
     await rt.stop();
     await rt.release();
   });

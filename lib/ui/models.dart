@@ -42,9 +42,54 @@ class ModelsView extends StatefulWidget {
 
 class _ModelsViewState extends State<ModelsView> {
   _ModelsFilter _filter = _ModelsFilter.all;
+  bool _openingDefaults = false;
+  bool _acting = false;
+  int _lastStateVersion = -1;
+  String? _fmtLocale;
+  NumberFormat? _decimal2;
+  NumberFormat? _decimal1;
 
   ArtifactStore get files => widget.files;
   ChatStore get db => widget.db;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastStateVersion = widget.files.stateVersion;
+    widget.files.addListener(_onFilesChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant ModelsView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.files != widget.files) {
+      oldWidget.files.removeListener(_onFilesChanged);
+      _lastStateVersion = widget.files.stateVersion;
+      widget.files.addListener(_onFilesChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.files.removeListener(_onFilesChanged);
+    super.dispose();
+  }
+
+  void _onFilesChanged() {
+    // Only rebuild the outer list structure on structural transitions (catalog
+    // changes, import start/end, queue add/remove/finish), not on 256 KB ticks.
+    if (widget.files.stateVersion != _lastStateVersion) {
+      _lastStateVersion = widget.files.stateVersion;
+      if (mounted) setState(() {});
+    }
+  }
+
+  void _ensureFormatters(String locale) {
+    if (_fmtLocale == locale && _decimal2 != null && _decimal1 != null) return;
+    _fmtLocale = locale;
+    _decimal2 = NumberFormat('0.00', locale);
+    _decimal1 = NumberFormat('0.0', locale);
+  }
 
   Future<void> act(BuildContext context, Future<void> Function() action) async {
     try {
@@ -60,14 +105,28 @@ class _ModelsViewState extends State<ModelsView> {
     }
   }
 
+  Future<void> _guardedAction(
+    BuildContext context,
+    Future<void> Function() action,
+  ) async {
+    if (_acting) return;
+    setState(() => _acting = true);
+    try {
+      await act(context, action);
+    } finally {
+      if (mounted) setState(() => _acting = false);
+    }
+  }
+
   Future<void> showAttestationDialog(BuildContext context) async {
     final strings = AppLocalizations.of(context);
+    final future = files.vault.attest();
     await showDialog<void>(
       context: context,
       builder: (dialog) => AlertDialog(
         title: Text(strings.deviceAttestation),
         content: FutureBuilder<AttestationReport>(
-          future: files.vault.attest(),
+          future: future,
           builder: (context, snapshot) {
             if (snapshot.hasError) {
               return Text(localizedException(strings, snapshot.error!));
@@ -130,44 +189,51 @@ class _ModelsViewState extends State<ModelsView> {
       builder: (dialog) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
           title: Text(strings.addCustomModel),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextFormField(
-                onChanged: (v) => name = v,
-                decoration: InputDecoration(
-                  labelText: strings.modelDisplayName,
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextFormField(
+                  onChanged: (v) => name = v,
+                  decoration: InputDecoration(
+                    labelText: strings.modelDisplayName,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 8),
-              DropdownButtonFormField<ModelFormat>(
-                initialValue: format,
-                isExpanded: true,
-                decoration: InputDecoration(labelText: strings.modelFormat),
-                items: const [
-                  DropdownMenuItem(
-                    value: ModelFormat.gguf,
-                    child: Text('GGUF (llama.cpp)'),
-                  ),
-                  DropdownMenuItem(
-                    value: ModelFormat.liteRtLm,
-                    child: Text('LiteRT-LM (.litertlm)'),
-                  ),
-                  DropdownMenuItem(
-                    value: ModelFormat.pte,
-                    child: Text('ExecuTorch (.pte)'),
-                  ),
-                ],
-                onChanged: (v) => update(() => format = v!),
-              ),
-              if (format == ModelFormat.liteRtLm)
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(strings.mtpTitle),
-                  value: supportsMtp,
-                  onChanged: (v) => update(() => supportsMtp = v == true),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<ModelFormat>(
+                  initialValue: format,
+                  isExpanded: true,
+                  decoration: InputDecoration(labelText: strings.modelFormat),
+                  items: const [
+                    DropdownMenuItem(
+                      value: ModelFormat.gguf,
+                      child: Text('GGUF (llama.cpp)'),
+                    ),
+                    DropdownMenuItem(
+                      value: ModelFormat.liteRtLm,
+                      child: Text('LiteRT-LM (.litertlm)'),
+                    ),
+                    DropdownMenuItem(
+                      value: ModelFormat.pte,
+                      child: Text('ExecuTorch (.pte)'),
+                    ),
+                  ],
+                  onChanged: (v) => update(() {
+                    format = v!;
+                    if (format != ModelFormat.liteRtLm) {
+                      supportsMtp = false;
+                    }
+                  }),
                 ),
-            ],
+                if (format == ModelFormat.liteRtLm)
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(strings.mtpTitle),
+                    value: supportsMtp,
+                    onChanged: (v) => update(() => supportsMtp = v == true),
+                  ),
+              ],
+            ),
           ),
           actions: [
             TextButton(
@@ -187,7 +253,7 @@ class _ModelsViewState extends State<ModelsView> {
       final created = await files.importCustomModel(
         format: format,
         displayName: name,
-        supportsMtp: supportsMtp,
+        supportsMtp: format == ModelFormat.liteRtLm && supportsMtp,
       );
       if (created != null) await db.saveCustomModel(created);
     });
@@ -202,49 +268,51 @@ class _ModelsViewState extends State<ModelsView> {
       builder: (dialog) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
           title: Text(strings.importProprietary),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              DropdownButtonFormField<AttestationPolicy>(
-                initialValue: policy,
-                isExpanded: true,
-                decoration: InputDecoration(
-                  labelText: strings.attestationPolicy,
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<AttestationPolicy>(
+                  initialValue: policy,
+                  isExpanded: true,
+                  decoration: InputDecoration(
+                    labelText: strings.attestationPolicy,
+                  ),
+                  items: const [
+                    DropdownMenuItem(
+                      value: AttestationPolicy.standardDevice,
+                      child: Text(
+                        'Standard Device (Keystore + Signature)',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    DropdownMenuItem(
+                      value: AttestationPolicy.strictHardware,
+                      child: Text(
+                        'Strict Hardware (TEE/StrongBox + Boot)',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    DropdownMenuItem(
+                      value: AttestationPolicy.auditOnly,
+                      child: Text(
+                        'Audit Only (Log Attestation)',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                  onChanged: (v) => update(() => policy = v!),
                 ),
-                items: const [
-                  DropdownMenuItem(
-                    value: AttestationPolicy.standardDevice,
-                    child: Text(
-                      'Standard Device (Keystore + Signature)',
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                const SizedBox(height: 8),
+                TextFormField(
+                  onChanged: (v) => pass = v,
+                  obscureText: true,
+                  decoration: InputDecoration(
+                    labelText: strings.passphraseOptional,
                   ),
-                  DropdownMenuItem(
-                    value: AttestationPolicy.strictHardware,
-                    child: Text(
-                      'Strict Hardware (TEE/StrongBox + Boot)',
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  DropdownMenuItem(
-                    value: AttestationPolicy.auditOnly,
-                    child: Text(
-                      'Audit Only (Log Attestation)',
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
-                onChanged: (v) => update(() => policy = v!),
-              ),
-              const SizedBox(height: 8),
-              TextFormField(
-                onChanged: (v) => pass = v,
-                obscureText: true,
-                decoration: InputDecoration(
-                  labelText: strings.passphraseOptional,
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
           actions: [
             TextButton(
@@ -276,6 +344,7 @@ class _ModelsViewState extends State<ModelsView> {
         builder: (dialog) {
           final strings = AppLocalizations.of(dialog);
           String? importError;
+          var adaptersFuture = files.adapters(model);
           return StatefulBuilder(
             builder: (context, update) => ListenableBuilder(
               listenable: files,
@@ -285,8 +354,8 @@ class _ModelsViewState extends State<ModelsView> {
                   title: Text(strings.loraAdapters),
                   content: SizedBox(
                     width: 360,
-                    child: FutureBuilder(
-                      future: files.adapters(model),
+                    child: FutureBuilder<List<LoraAdapter>>(
+                      future: adaptersFuture,
                       builder: (context, snapshot) {
                         if (snapshot.hasError) {
                           return Text(
@@ -347,6 +416,12 @@ class _ModelsViewState extends State<ModelsView> {
                                                 model,
                                                 adapter.id,
                                               );
+                                              if (context.mounted) {
+                                                update(() {
+                                                  adaptersFuture = files
+                                                      .adapters(model);
+                                                });
+                                              }
                                             }
                                           }),
                                   ),
@@ -360,7 +435,7 @@ class _ModelsViewState extends State<ModelsView> {
                   actions: [
                     if (files.importingAdapter)
                       TextButton(
-                        onPressed: () => act(dialog, files.cancel),
+                        onPressed: () => act(dialog, files.cancelImport),
                         child: Text(strings.cancelTransfer),
                       ),
                     TextButton(
@@ -376,6 +451,11 @@ class _ModelsViewState extends State<ModelsView> {
                               update(() => importError = null);
                               try {
                                 await files.importAdapter(model);
+                                if (context.mounted) {
+                                  update(() {
+                                    adaptersFuture = files.adapters(model);
+                                  });
+                                }
                               } catch (error) {
                                 if (context.mounted) {
                                   update(
@@ -404,6 +484,7 @@ class _ModelsViewState extends State<ModelsView> {
         builder: (dialog) {
           final strings = AppLocalizations.of(dialog);
           String? importError;
+          var draftersFuture = files.drafters(model);
           return StatefulBuilder(
             builder: (context, update) => ListenableBuilder(
               listenable: files,
@@ -413,8 +494,8 @@ class _ModelsViewState extends State<ModelsView> {
                   title: Text(strings.draftModels),
                   content: SizedBox(
                     width: 360,
-                    child: FutureBuilder(
-                      future: files.drafters(model),
+                    child: FutureBuilder<List<DraftModel>>(
+                      future: draftersFuture,
                       builder: (context, snapshot) {
                         if (snapshot.hasError) {
                           return Text(
@@ -479,6 +560,12 @@ class _ModelsViewState extends State<ModelsView> {
                                                 model,
                                                 d.id,
                                               );
+                                              if (context.mounted) {
+                                                update(() {
+                                                  draftersFuture = files
+                                                      .drafters(model);
+                                                });
+                                              }
                                             }
                                           }),
                                   ),
@@ -492,7 +579,7 @@ class _ModelsViewState extends State<ModelsView> {
                   actions: [
                     if (files.importingDrafter)
                       TextButton(
-                        onPressed: () => act(dialog, files.cancel),
+                        onPressed: () => act(dialog, files.cancelImport),
                         child: Text(strings.cancelTransfer),
                       ),
                     TextButton(
@@ -508,6 +595,11 @@ class _ModelsViewState extends State<ModelsView> {
                               update(() => importError = null);
                               try {
                                 await files.importDrafter(model);
+                                if (context.mounted) {
+                                  update(() {
+                                    draftersFuture = files.drafters(model);
+                                  });
+                                }
                               } catch (error) {
                                 if (context.mounted) {
                                   update(
@@ -529,7 +621,7 @@ class _ModelsViewState extends State<ModelsView> {
         },
       );
 
-  Widget artifact(
+  Widget _artifactTile(
     BuildContext context,
     Artifact a,
     String label, {
@@ -537,12 +629,13 @@ class _ModelsViewState extends State<ModelsView> {
     ChatModel? onnxModel,
   }) {
     final strings = AppLocalizations.of(context);
+    _ensureFormatters(strings.localeName);
+    final decimal = _decimal2!;
     final ready = files.has(a);
     final partial = files.partialBytes(a);
     final qIndex = files.queuePosition(a.name);
     final inQueue = qIndex >= 0;
     final importEnabled = !files.isImporting && !inQueue;
-    final decimal = NumberFormat('0.00', strings.localeName);
     final size = a.bytes >= 1073741824
         ? '${decimal.format(a.bytes / 1073741824)} GiB'
         : '${decimal.format(a.bytes / 1048576)} MiB';
@@ -636,7 +729,9 @@ class _ModelsViewState extends State<ModelsView> {
                           ],
                         ),
                       );
-                      if (confirmed == true) files.discardPartial(a);
+                      if (confirmed == true) {
+                        await files.discardPartialAsync(a);
+                      }
                     })
                   : null,
             ),
@@ -649,8 +744,9 @@ class _ModelsViewState extends State<ModelsView> {
     final strings = AppLocalizations.of(context);
     final queue = files.downloadQueue;
     if (queue.isEmpty) return const SizedBox.shrink();
+    _ensureFormatters(strings.localeName);
+    final decimal = _decimal1!;
     final active = queue.first;
-    final decimal = NumberFormat('0.0', strings.localeName);
     String fmtSize(int bytes) => bytes >= 1073741824
         ? '${decimal.format(bytes / 1073741824)} GiB'
         : '${decimal.format(bytes / 1048576)} MiB';
@@ -797,7 +893,11 @@ class _ModelsViewState extends State<ModelsView> {
                 ),
               ),
               if (speech.installingSpeechModel)
-                LinearProgressIndicator(value: speech.speechInstallProgress),
+                LinearProgressIndicator(
+                  value: speech.speechInstallProgress > 0
+                      ? speech.speechInstallProgress
+                      : null,
+                ),
               Wrap(
                 spacing: 8,
                 runSpacing: 6,
@@ -833,314 +933,417 @@ class _ModelsViewState extends State<ModelsView> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final strings = AppLocalizations.of(context);
-    final factoryProfile = Profile(prompt: strings.defaultPrompt);
-    return ListenableBuilder(
-      listenable: files,
-      builder: (context, _) {
-        final models = switch (_filter) {
-          _ModelsFilter.all => files.allModels,
-          _ModelsFilter.catalog => catalog,
-          _ModelsFilter.custom => files.customModels,
-          _ModelsFilter.speech => const <ChatModel>[],
-        };
-        return ListView(
-          padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+  Widget _header(BuildContext context, AppLocalizations strings) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
           children: [
-            Wrap(
-              spacing: 6,
-              runSpacing: 4,
-              children: [
-                ChoiceChip(
-                  label: Text(strings.allFilter),
-                  selected: _filter == _ModelsFilter.all,
-                  onSelected: (_) => setState(() => _filter = _ModelsFilter.all),
-                ),
-                ChoiceChip(
-                  label: Text(strings.catalogFilter),
-                  selected: _filter == _ModelsFilter.catalog,
-                  onSelected: (_) =>
-                      setState(() => _filter = _ModelsFilter.catalog),
-                ),
-                ChoiceChip(
-                  label: Text(strings.customVaultFilter),
-                  selected: _filter == _ModelsFilter.custom,
-                  onSelected: (_) =>
-                      setState(() => _filter = _ModelsFilter.custom),
-                ),
-                if (widget.speech != null)
-                  ChoiceChip(
-                    label: Text(strings.speechFilter),
-                    selected: _filter == _ModelsFilter.speech,
-                    onSelected: (_) =>
-                        setState(() => _filter = _ModelsFilter.speech),
-                  ),
-              ],
+            ChoiceChip(
+              label: Text(strings.allFilter),
+              selected: _filter == _ModelsFilter.all,
+              onSelected: (_) => setState(() => _filter = _ModelsFilter.all),
             ),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              children: [
-                OutlinedButton.icon(
-                  onPressed: files.isImporting
-                      ? null
-                      : () => addCustomModelDialog(context),
-                  icon: const Icon(Icons.add_box_outlined, size: 18),
-                  label: Text(strings.addCustomModel),
-                ),
-                OutlinedButton.icon(
-                  onPressed: files.isImporting
-                      ? null
-                      : () => importProprietaryDialog(context),
-                  icon: const Icon(Icons.verified_user_outlined, size: 18),
-                  label: Text(strings.importProprietary),
-                ),
-                TextButton.icon(
-                  onPressed: () => showAttestationDialog(context),
-                  icon: const Icon(Icons.security_outlined, size: 18),
-                  label: Text(strings.deviceAttestation),
-                ),
-              ],
+            ChoiceChip(
+              label: Text(strings.catalogFilter),
+              selected: _filter == _ModelsFilter.catalog,
+              onSelected: (_) =>
+                  setState(() => _filter = _ModelsFilter.catalog),
             ),
-            if (widget.runtime case final ResidentModelRuntime resident)
-              ResidentModelCard(
-                runtime: resident,
-                busy: widget.busy,
-                onUnload: () => act(
-                  context,
-                  () => widget.unload != null
-                      ? widget.unload!()
-                      : resident.unload(),
-                ),
-                onManage: widget.preload == null
-                    ? null
-                    : () => showMemoryManagerSheet(
-                        context,
-                        runtime: resident,
-                        files: files,
-                        busy: widget.busy,
-                        onLoadModel: (m) => act(context, () async {
-                          await widget.preload!(m);
-                        }),
-                        onUnload: () => act(
-                          context,
-                          () => widget.unload != null
-                              ? widget.unload!()
-                              : resident.unload(),
-                        ),
-                      ),
-              ),
-            if (files.downloadQueue.isNotEmpty) _downloadQueueCard(context),
-            if (files.isImporting && files.current != null)
-              Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    children: [
-                      Text(files.current!.name),
-                      LinearProgressIndicator(value: files.progress),
-                      TextButton(
-                        onPressed: () => act(context, files.cancel),
-                        child: Text(strings.cancelTransfer),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            if (_filter == _ModelsFilter.speech && widget.speech != null)
-              _speechSection(context, widget.speech!),
-            for (final m in models)
-              Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          if (m.isProprietary)
-                            const Padding(
-                              padding: EdgeInsets.only(right: 6),
-                              child: Icon(Icons.shield_outlined, size: 18),
-                            ),
-                          Expanded(
-                            child: Text(
-                              m.label,
-                              style: Theme.of(context).textTheme.titleMedium,
-                            ),
-                          ),
-                        ],
-                      ),
-                      Text([m.edition, m.engine.label].nonNulls.join(' · ')),
-                      artifact(
-                        context,
-                        m.weights,
-                        strings.weights,
-                        queueLabel: '${m.label} · ${strings.weights}',
-                        onnxModel: m.format == ModelFormat.onnx ? m : null,
-                      ),
-                      if (m.projector case final p?)
-                        artifact(
-                          context,
-                          p,
-                          strings.imageProjector,
-                          queueLabel: '${m.label} · ${strings.imageProjector}',
-                        ),
-                      if (m.tokenizer case final tokenizer?)
-                        artifact(
-                          context,
-                          tokenizer,
-                          strings.tokenizer,
-                          queueLabel: '${m.label} · ${strings.tokenizer}',
-                        ),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 4,
-                        children: [
-                          FilledButton.tonal(
-                            onPressed: files.ready(m) && !files.isImporting
-                                ? () => act(context, () => widget.choose(m))
-                                : null,
-                            child: Text(strings.newChat),
-                          ),
-                          if (widget.runtime
-                              case final ResidentModelRuntime resident
-                              when files.ready(m))
-                            ValueListenableBuilder<ResidentModelInfo?>(
-                              valueListenable: resident.residentModel,
-                              builder: (context, active, _) {
-                                final isLoaded = active?.modelId == m.id;
-                                final loading =
-                                    active?.status ==
-                                    ResidentModelStatus.loading;
-                                return OutlinedButton.icon(
-                                  onPressed: widget.busy || loading
-                                      ? null
-                                      : () => act(
-                                          context,
-                                          () => isLoaded
-                                              ? (widget.unload != null
-                                                    ? widget.unload!()
-                                                    : resident.unload())
-                                              : (widget.preload != null
-                                                    ? widget.preload!(m)
-                                                    : () async {
-                                                        final d =
-                                                            await db
-                                                                .savedDefaults(
-                                                                  m.id,
-                                                                ) ??
-                                                            factoryProfile;
-                                                        await resident.preload(
-                                                          m,
-                                                          d,
-                                                        );
-                                                      }()),
-                                        ),
-                                  icon: Icon(
-                                    isLoaded
-                                        ? Icons.stop_circle_outlined
-                                        : Icons.memory,
-                                    size: 16,
-                                  ),
-                                  label: Text(
-                                    isLoaded
-                                        ? strings.unloadFromRam
-                                        : strings.loadIntoRam,
-                                  ),
-                                );
-                              },
-                            ),
-                          TextButton(
-                            onPressed: () => act(context, () async {
-                              final defaults =
-                                  await db.savedDefaults(m.id) ??
-                                  factoryProfile;
-                              final adapters = m.supportsLora
-                                  ? await files.adapters(m)
-                                  : null;
-                              final drafters = m.supportsExternalDrafter
-                                  ? await files.drafters(m)
-                                  : null;
-                              if (!context.mounted) return;
-                              final value = await editProfile(
-                                context,
-                                defaults,
-                                strings.modelDefaults,
-                                defaults: factoryProfile,
-                                supportsMtp: m.supportsMtp,
-                                supportsLlamaSpeculative:
-                                    m.supportsExternalDrafter,
-                                supportsNpu: m.supportsNpu,
-                                supportsLlamaTuning:
-                                    m.format == ModelFormat.gguf,
-                                adapters: adapters,
-                                drafters: drafters,
-                                execuTorch:
-                                    m.engine == InferenceEngine.execuTorch,
-                              );
-                              if (value != null) {
-                                await db.saveDefaults(m.id, value);
-                              }
-                            }),
-                            child: Text(strings.defaults),
-                          ),
-                          if (m.supportsLora)
-                            TextButton(
-                              onPressed: files.isImporting
-                                  ? null
-                                  : () => manageAdapters(context, m),
-                              child: Text(strings.loraAdapters),
-                            ),
-                          if (m.supportsExternalDrafter)
-                            TextButton(
-                              onPressed: files.isImporting
-                                  ? null
-                                  : () => manageDrafters(context, m),
-                              child: Text(strings.draftModels),
-                            ),
-                          if (m.isCustom &&
-                              !m.isProprietary &&
-                              m.format == ModelFormat.gguf &&
-                              m.projector == null)
-                            TextButton(
-                              onPressed: files.isImporting
-                                  ? null
-                                  : () => act(context, () async {
-                                      final updated = await files
-                                          .importCustomProjector(m);
-                                      if (updated != null) {
-                                        await db.saveCustomModel(updated);
-                                      }
-                                    }),
-                              child: Text(strings.importProjector),
-                            ),
-                          if (!files.isImporting &&
-                              !files.isModelDownloading(m) &&
-                              (files.has(m.weights) ||
-                                  m.isCustom ||
-                                  (m.projector != null &&
-                                      files.has(m.projector!)) ||
-                                  (m.tokenizer != null &&
-                                      files.has(m.tokenizer!))))
-                            IconButton(
-                              tooltip: strings.removeModel,
-                              onPressed: () =>
-                                  act(context, () => widget.remove(m)),
-                              icon: const Icon(Icons.delete_outline),
-                            ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
+            ChoiceChip(
+              label: Text(strings.customVaultFilter),
+              selected: _filter == _ModelsFilter.custom,
+              onSelected: (_) =>
+                  setState(() => _filter = _ModelsFilter.custom),
+            ),
+            if (widget.speech != null)
+              ChoiceChip(
+                label: Text(strings.speechFilter),
+                selected: _filter == _ModelsFilter.speech,
+                onSelected: (_) =>
+                    setState(() => _filter = _ModelsFilter.speech),
               ),
           ],
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            OutlinedButton.icon(
+              onPressed: files.isImporting
+                  ? null
+                  : () => addCustomModelDialog(context),
+              icon: const Icon(Icons.add_box_outlined, size: 18),
+              label: Text(strings.addCustomModel),
+            ),
+            OutlinedButton.icon(
+              onPressed: files.isImporting
+                  ? null
+                  : () => importProprietaryDialog(context),
+              icon: const Icon(Icons.verified_user_outlined, size: 18),
+              label: Text(strings.importProprietary),
+            ),
+            TextButton.icon(
+              onPressed: () => showAttestationDialog(context),
+              icon: const Icon(Icons.security_outlined, size: 18),
+              label: Text(strings.deviceAttestation),
+            ),
+          ],
+        ),
+        if (widget.runtime case final ResidentModelRuntime resident)
+          ResidentModelCard(
+            runtime: resident,
+            busy: widget.busy,
+            onUnload: () => act(
+              context,
+              () => widget.unload != null ? widget.unload!() : resident.unload(),
+            ),
+            onManage: widget.preload == null
+                ? null
+                : () => showMemoryManagerSheet(
+                    context,
+                    runtime: resident,
+                    files: files,
+                    busy: widget.busy,
+                    onLoadModel: (m) => act(context, () async {
+                      await widget.preload!(m);
+                    }),
+                    onUnload: () => act(
+                      context,
+                      () => widget.unload != null
+                          ? widget.unload!()
+                          : resident.unload(),
+                    ),
+                  ),
+          ),
+        ListenableBuilder(
+          listenable: files,
+          builder: (context, _) => Column(
+            children: [
+              if (files.downloadQueue.isNotEmpty) _downloadQueueCard(context),
+              if (files.isImporting)
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      children: [
+                        Text(files.importingLabel ?? ''),
+                        LinearProgressIndicator(
+                          value: files.importingCustom ||
+                                  files.importingAdapter ||
+                                  files.importingDrafter
+                              ? null
+                              : files.progress,
+                        ),
+                        TextButton(
+                          onPressed: () => act(context, files.cancelImport),
+                          child: Text(strings.cancelTransfer),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        if (_filter == _ModelsFilter.speech && widget.speech != null)
+          _speechSection(context, widget.speech!),
+      ],
+    );
+  }
+
+  Widget _buildModelCard(
+    BuildContext context,
+    ChatModel m,
+    AppLocalizations strings,
+    Profile factoryProfile,
+  ) {
+    return _ScopedModelListener(
+      files: files,
+      model: m,
+      builder: (context) {
+        final ready = files.ready(m);
+        final locked = widget.busy || _acting;
+        return Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    if (m.isProprietary)
+                      const Padding(
+                        padding: EdgeInsets.only(right: 6),
+                        child: Icon(Icons.shield_outlined, size: 18),
+                      ),
+                    Expanded(
+                      child: Text(
+                        m.label,
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ),
+                  ],
+                ),
+                Text([m.edition, m.engine.label].nonNulls.join(' · ')),
+                _artifactTile(
+                  context,
+                  m.weights,
+                  strings.weights,
+                  queueLabel: '${m.label} · ${strings.weights}',
+                  onnxModel: m.format == ModelFormat.onnx ? m : null,
+                ),
+                if (m.projector case final p?)
+                  _artifactTile(
+                    context,
+                    p,
+                    strings.imageProjector,
+                    queueLabel: '${m.label} · ${strings.imageProjector}',
+                  ),
+                if (m.tokenizer case final tokenizer?)
+                  _artifactTile(
+                    context,
+                    tokenizer,
+                    strings.tokenizer,
+                    queueLabel: '${m.label} · ${strings.tokenizer}',
+                  ),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    FilledButton.tonal(
+                      onPressed: ready && !files.isImporting && !locked
+                          ? () => _guardedAction(context, () => widget.choose(m))
+                          : null,
+                      child: Text(strings.newChat),
+                    ),
+                    if (widget.runtime case final ResidentModelRuntime resident
+                        when ready)
+                      ValueListenableBuilder<ResidentModelInfo?>(
+                        valueListenable: resident.residentModel,
+                        builder: (context, active, _) {
+                          final isLoaded = active?.modelId == m.id;
+                          final loading =
+                              active?.status == ResidentModelStatus.loading;
+                          final generating =
+                              active?.status == ResidentModelStatus.generating;
+                          return OutlinedButton.icon(
+                            onPressed: locked || loading || generating
+                                ? null
+                                : () => _guardedAction(
+                                    context,
+                                    () => isLoaded
+                                        ? (widget.unload != null
+                                              ? widget.unload!()
+                                              : resident.unload())
+                                        : (widget.preload != null
+                                              ? widget.preload!(m)
+                                              : () async {
+                                                  final d =
+                                                      await db.savedDefaults(
+                                                        m.id,
+                                                      ) ??
+                                                      factoryProfile;
+                                                  await resident.preload(m, d);
+                                                }()),
+                                  ),
+                            icon: Icon(
+                              isLoaded
+                                  ? Icons.stop_circle_outlined
+                                  : Icons.memory,
+                              size: 16,
+                            ),
+                            label: Text(
+                              isLoaded
+                                  ? strings.unloadFromRam
+                                  : strings.loadIntoRam,
+                            ),
+                          );
+                        },
+                      ),
+                    TextButton(
+                      onPressed: _openingDefaults
+                          ? null
+                          : () => act(context, () async {
+                              setState(() => _openingDefaults = true);
+                              try {
+                                final defaults =
+                                    await db.savedDefaults(m.id) ??
+                                    factoryProfile;
+                                final adapters = m.supportsLora
+                                    ? await files.adapters(m)
+                                    : null;
+                                final drafters = m.supportsExternalDrafter
+                                    ? await files.drafters(m)
+                                    : null;
+                                if (!context.mounted) return;
+                                final value = await editProfile(
+                                  context,
+                                  defaults,
+                                  strings.modelDefaults,
+                                  defaults: factoryProfile,
+                                  supportsMtp: m.supportsMtp,
+                                  supportsLlamaSpeculative:
+                                      m.supportsExternalDrafter,
+                                  supportsNpu: m.supportsNpu,
+                                  supportsLlamaTuning:
+                                      m.format == ModelFormat.gguf,
+                                  adapters: adapters,
+                                  drafters: drafters,
+                                  execuTorch:
+                                      m.engine == InferenceEngine.execuTorch,
+                                );
+                                if (value != null) {
+                                  await db.saveDefaults(m.id, value);
+                                }
+                              } finally {
+                                if (mounted) {
+                                  setState(() => _openingDefaults = false);
+                                }
+                              }
+                            }),
+                      child: Text(strings.defaults),
+                    ),
+                    if (m.supportsLora)
+                      TextButton(
+                        onPressed: files.isImporting
+                            ? null
+                            : () => manageAdapters(context, m),
+                        child: Text(strings.loraAdapters),
+                      ),
+                    if (m.supportsExternalDrafter)
+                      TextButton(
+                        onPressed: files.isImporting
+                            ? null
+                            : () => manageDrafters(context, m),
+                        child: Text(strings.draftModels),
+                      ),
+                    if (m.isCustom &&
+                        !m.isProprietary &&
+                        m.format == ModelFormat.gguf &&
+                        m.projector == null)
+                      TextButton(
+                        onPressed: files.isImporting
+                            ? null
+                            : () => act(context, () async {
+                                final updated = await files
+                                    .importCustomProjector(m);
+                                if (updated != null) {
+                                  await db.saveCustomModel(updated);
+                                }
+                              }),
+                        child: Text(strings.importProjector),
+                      ),
+                    if (!files.isImporting &&
+                        !files.isModelDownloading(m) &&
+                        (files.has(m.weights) ||
+                            m.isCustom ||
+                            (m.projector != null && files.has(m.projector!)) ||
+                            (m.tokenizer != null && files.has(m.tokenizer!))))
+                      IconButton(
+                        tooltip: strings.removeModel,
+                        onPressed: locked
+                            ? null
+                            : () => _guardedAction(
+                                context,
+                                () => widget.remove(m),
+                              ),
+                        icon: const Icon(Icons.delete_outline),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
         );
       },
     );
   }
+
+  @override
+  Widget build(BuildContext context) {
+    final strings = AppLocalizations.of(context);
+    final factoryProfile = Profile(prompt: strings.defaultPrompt);
+    final models = switch (_filter) {
+      _ModelsFilter.all => files.allModels,
+      _ModelsFilter.catalog => catalog,
+      _ModelsFilter.custom => files.customModels,
+      _ModelsFilter.speech => const <ChatModel>[],
+    };
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+      itemCount: 1 + models.length,
+      itemBuilder: (context, index) {
+        if (index == 0) return _header(context, strings);
+        return _buildModelCard(
+          context,
+          models[index - 1],
+          strings,
+          factoryProfile,
+        );
+      },
+    );
+  }
+}
+
+/// Rebuilds an individual model card only on structural [ArtifactStore] changes
+/// or while that specific [model] is actively downloading, avoiding 60+ sync
+/// disk syscalls across unrelated cards on every 256 KB download tick.
+class _ScopedModelListener extends StatefulWidget {
+  const _ScopedModelListener({
+    required this.files,
+    required this.model,
+    required this.builder,
+  });
+
+  final ArtifactStore files;
+  final ChatModel model;
+  final WidgetBuilder builder;
+
+  @override
+  State<_ScopedModelListener> createState() => _ScopedModelListenerState();
+}
+
+class _ScopedModelListenerState extends State<_ScopedModelListener> {
+  late int _lastVersion = widget.files.stateVersion;
+  late bool _wasDownloading = widget.files.isModelDownloading(widget.model);
+
+  @override
+  void initState() {
+    super.initState();
+    widget.files.addListener(_onChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ScopedModelListener oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.files != widget.files) {
+      oldWidget.files.removeListener(_onChanged);
+      widget.files.addListener(_onChanged);
+    }
+    _lastVersion = widget.files.stateVersion;
+    _wasDownloading = widget.files.isModelDownloading(widget.model);
+  }
+
+  @override
+  void dispose() {
+    widget.files.removeListener(_onChanged);
+    super.dispose();
+  }
+
+  void _onChanged() {
+    final version = widget.files.stateVersion;
+    final downloading = widget.files.isModelDownloading(widget.model);
+    if (version != _lastVersion || downloading || _wasDownloading) {
+      _lastVersion = version;
+      _wasDownloading = downloading;
+      if (mounted) setState(() {});
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context);
 }

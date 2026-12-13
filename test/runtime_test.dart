@@ -335,15 +335,24 @@ void main() {
   );
 
   test(
-    'rejects an oversized prompt and releases failed model resources',
+    'rejects an oversized prompt without evicting healthy weights and releases failed model resources',
     () async {
       await files.file(model.weights).create();
       await expectLater(
         runtime.answer(model, profile, [], 'x' * 400, null),
         emitsError(problem(Problem.promptTooLong)),
       );
+      expect(engine.closes, 0);
+      expect(runtime.backend, isNotNull);
+
+      // Genuine native failure still evicts and releases the model.
+      final pending = runtime.answer(model, profile, [], 'Boom', null).toList();
+      final chat = engine.chats.last;
+      await chat.started.future;
+      chat.responses.addError(StateError('native crash'));
+      await chat.responses.close();
+      await expectLater(pending, throwsA(isA<StateError>()));
       expect(engine.closes, 1);
-      expect(engine.chats.single.closes, 1);
       expect(runtime.backend, isNull);
     },
   );

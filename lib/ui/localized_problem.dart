@@ -1,6 +1,6 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../application/app_log.dart';
 import '../application/app_problem.dart';
 import '../l10n/app_localizations.dart';
 
@@ -29,6 +29,7 @@ String localizedProblem(
   Problem.installModelFirst when model != null => strings.installModelFirst(
     model,
   ),
+  Problem.installModelFirst => strings.modelRequired,
   Problem.projectorRequired => strings.projectorRequired,
   Problem.promptTooLong => strings.promptTooLong,
   Problem.emptyAnswer => strings.emptyAnswer,
@@ -41,12 +42,20 @@ String localizedException(AppLocalizations strings, Object error) {
     PlatformException() => Problem.fromCode(error.code),
     _ => null,
   };
-  if (problem == null) debugPrint(error.toString());
+  if (problem == null) {
+    appLog('ui', 'Unexpected error', error: error);
+  }
   final base = localizedProblem(strings, problem);
   if (error is AppProblem &&
       error.detail != null &&
       error.detail!.trim().isNotEmpty) {
     return '$base (${error.detail!.trim()})';
+  }
+  if (error is PlatformException &&
+      problem != null &&
+      error.message != null &&
+      error.message!.trim().isNotEmpty) {
+    return '$base (${error.message!.trim()})';
   }
   return base;
 }
