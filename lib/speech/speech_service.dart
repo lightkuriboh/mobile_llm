@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_edge_ai/flutter_edge_ai.dart' as edge;
 import 'package:flutter_edge_ai_speech/flutter_edge_ai_speech.dart';
 
+import '../application/app_log.dart';
 import '../application/app_problem.dart';
 
 enum SpeechInputMode {
@@ -25,21 +27,48 @@ enum SpeechBackendKind {
   final String label;
 }
 
-/// Extracts complete speakable sentences from streaming LLM deltas so TTS can
-/// start speaking immediately while generation continues.
+/// Extracts complete speakable sentences from streaming LLM deltas while
+/// stripping Markdown noise and `<think>...</think>` reasoning blocks.
 class SentenceSpeechBuffer {
   final StringBuffer _pending = StringBuffer();
+  var _inThinking = false;
+  var _scanOffset = 0;
 
   static final _markdownNoise = RegExp(r'[*_`#>\[\]]+');
+  static final _whitespace = RegExp(r'\s+');
+  static final _thinkBlock = RegExp(r'<think>[\s\S]*?</think>', caseSensitive: false);
   static final _sentenceEnd = RegExp(r'([.!?。！？]+[\s\n]+|\n{2,})');
 
   List<String> push(String delta) {
     if (delta.isEmpty) return const [];
-    _pending.write(delta);
+    var text = delta;
+    while (text.isNotEmpty) {
+      if (_inThinking) {
+        final closeIdx = text.indexOf('</think>');
+        if (closeIdx < 0) return const [];
+        _inThinking = false;
+        text = text.substring(closeIdx + '</think>'.length);
+        continue;
+      }
+      final openIdx = text.indexOf('<think>');
+      if (openIdx < 0) {
+        _pending.write(text);
+        break;
+      }
+      if (openIdx > 0) {
+        _pending.write(text.substring(0, openIdx));
+      }
+      _inThinking = true;
+      text = text.substring(openIdx + '<think>'.length);
+    }
+
     final raw = _pending.toString();
+    if (raw.isEmpty) return const [];
     final ready = <String>[];
     var consumed = 0;
-    for (final match in _sentenceEnd.allMatches(raw)) {
+    final start = (_scanOffset - 4).clamp(0, raw.length);
+    for (final match in _sentenceEnd.allMatches(raw, start)) {
+      if (match.end <= consumed) continue;
       final candidate = _clean(raw.substring(consumed, match.end));
       if (candidate.length >= 10) {
         ready.add(candidate);
@@ -51,6 +80,9 @@ class SentenceSpeechBuffer {
       _pending
         ..clear()
         ..write(remainder);
+      _scanOffset = 0;
+    } else {
+      _scanOffset = raw.length;
     }
     return ready;
   }
@@ -58,13 +90,61 @@ class SentenceSpeechBuffer {
   String? flush() {
     final text = _clean(_pending.toString());
     _pending.clear();
+    _inThinking = false;
+    _scanOffset = 0;
     return text.isEmpty ? null : text;
   }
 
-  void clear() => _pending.clear();
+  void clear() {
+    _pending.clear();
+    _inThinking = false;
+    _scanOffset = 0;
+  }
 
-  static String _clean(String raw) =>
-      raw.replaceAll(_markdownNoise, '').replaceAll(RegExp(r'\s+'), ' ').trim();
+  static String _clean(String raw) => raw
+      .replaceAll(_thinkBlock, '')
+      .replaceAll('<think>', '')
+      .replaceAll('</think>', '')
+      .replaceAll(_markdownNoise, '')
+      .replaceAll(_whitespace, ' ')
+      .trim();
+}
+
+/// Extracts raw PCM payload from a RIFF WAV byte buffer by locating the `data`
+/// chunk rather than blindly slicing at byte offset 44.
+Uint8List _extractWavPcm(Uint8List bytes) {
+  if (bytes.length < 12) return Uint8List(0);
+  final isRiff =
+      bytes[0] == 0x52 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x46 &&
+      bytes[8] == 0x57 &&
+      bytes[9] == 0x41 &&
+      bytes[10] == 0x56 &&
+      bytes[11] == 0x45;
+  if (!isRiff) {
+    return bytes.length > 44 ? Uint8List.sublistView(bytes, 44) : Uint8List(0);
+  }
+  final view = ByteData.sublistView(bytes);
+  var offset = 12;
+  while (offset + 8 <= bytes.length) {
+    final isData =
+        bytes[offset] == 0x64 &&
+        bytes[offset + 1] == 0x61 &&
+        bytes[offset + 2] == 0x74 &&
+        bytes[offset + 3] == 0x61;
+    final chunkSize = view.getUint32(offset + 4, Endian.little);
+    final dataStart = offset + 8;
+    if (isData) {
+      final dataEnd = (dataStart + chunkSize).clamp(dataStart, bytes.length);
+      return Uint8List.sublistView(bytes, dataStart, dataEnd);
+    }
+    final step = 8 + chunkSize + (chunkSize.isOdd ? 1 : 0);
+    if (step <= 8) break;
+    offset += step;
+  }
+  return bytes.length > 44 ? Uint8List.sublistView(bytes, 44) : Uint8List(0);
 }
 
 /// Coordinates offline microphone recording (16 kHz mono PCM WAV), audio clip
@@ -97,6 +177,7 @@ class SpeechService extends ChangeNotifier {
   double speechRate = 1.0;
   String partialTranscript = '';
   String? activeClipPath;
+  int? lastSttErrorCode;
   SpeechBackendKind sttBackend = SpeechBackendKind.systemOffline;
   SpeechBackendKind ttsBackend = SpeechBackendKind.systemOffline;
   bool neuralSttInstalled = false;
@@ -107,32 +188,49 @@ class SpeechService extends ChangeNotifier {
   final SentenceSpeechBuffer _streamBuffer = SentenceSpeechBuffer();
   void Function(String text, bool isFinal)? _onDictationUpdate;
 
+  bool _disposed = false;
+  int _speakEpoch = 0;
+  bool _drainingNeuralTts = false;
+  final Queue<({String text, String localeTag, int epoch, Completer<void> done})>
+  _neuralTtsQueue = Queue();
+
+  void _safeNotify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  void clearDictationCallback() {
+    _onDictationUpdate = null;
+  }
+
   Future<void> _onPlatformCall(MethodCall call) async {
+    if (_disposed) return;
     switch (call.method) {
       case 'amplitude':
         level = ((call.arguments as num?)?.toDouble() ?? 0).clamp(0.0, 1.0);
-        notifyListeners();
+        _safeNotify();
       case 'ttsState':
         speaking = call.arguments == 'speaking';
-        notifyListeners();
+        _safeNotify();
       case 'playbackState':
         playingClip = call.arguments == 'playing';
         if (!playingClip) activeClipPath = null;
-        notifyListeners();
+        _safeNotify();
       case 'sttPartial':
         final text = (call.arguments as String?) ?? '';
         partialTranscript = text;
         _onDictationUpdate?.call(text, false);
-        notifyListeners();
+        _safeNotify();
       case 'sttFinal':
         final text = (call.arguments as String?) ?? '';
         dictating = false;
         partialTranscript = text;
         _onDictationUpdate?.call(text, true);
-        notifyListeners();
+        _safeNotify();
       case 'sttError':
+        lastSttErrorCode = (call.arguments as num?)?.toInt();
+        appLog('speech', 'Native STT error code=$lastSttErrorCode');
         dictating = false;
-        notifyListeners();
+        _safeNotify();
     }
   }
 
@@ -146,7 +244,8 @@ class SpeechService extends ChangeNotifier {
         'neuralSttInstalled': neuralSttInstalled,
         'neuralTtsInstalled': neuralTtsInstalled,
       };
-    } on PlatformException {
+    } on PlatformException catch (error) {
+      appLog('speech', 'status failed', error: error);
       return {
         'ttsAvailable': false,
         'sttAvailable': false,
@@ -171,18 +270,18 @@ class SpeechService extends ChangeNotifier {
       handsFreeVoice = false;
       unawaited(stopSpeaking());
     }
-    notifyListeners();
+    _safeNotify();
   }
 
   void setHandsFreeVoice(bool enabled) {
     handsFreeVoice = enabled;
     if (enabled) autoSpeak = true;
-    notifyListeners();
+    _safeNotify();
   }
 
   void setSpeechRate(double rate) {
     speechRate = rate.clamp(0.5, 2.0);
-    notifyListeners();
+    _safeNotify();
   }
 
   /// Stops any ongoing playback or TTS (barge-in before recording/sending).
@@ -206,8 +305,13 @@ class SpeechService extends ChangeNotifier {
       });
       recording = true;
       level = 0;
-      notifyListeners();
+      _safeNotify();
       return path;
+    } on MissingPluginException {
+      throw const AppProblem(
+        Problem.speechUnavailable,
+        'Audio recording is unavailable on this platform',
+      );
     } on PlatformException catch (e) {
       if (e.code == 'micPermissionDenied') {
         throw const AppProblem(Problem.micPermissionDenied);
@@ -223,12 +327,17 @@ class SpeechService extends ChangeNotifier {
       final path = await _channel.invokeMethod<String>('stopRecording');
       recording = false;
       level = 0;
-      notifyListeners();
+      _safeNotify();
       return path;
+    } on MissingPluginException {
+      recording = false;
+      level = 0;
+      _safeNotify();
+      return null;
     } on PlatformException catch (e) {
       recording = false;
       level = 0;
-      notifyListeners();
+      _safeNotify();
       throw AppProblem(Problem.speechUnavailable, e.message);
     }
   }
@@ -237,11 +346,11 @@ class SpeechService extends ChangeNotifier {
     if (!recording) return;
     recording = false;
     level = 0;
-    notifyListeners();
+    _safeNotify();
     try {
       await _channel.invokeMethod<void>('cancelRecording');
-    } on PlatformException {
-      // Ignore cleanup failures.
+    } on PlatformException catch (error) {
+      appLog('speech', 'cancelRecording failed', error: error);
     } on MissingPluginException {
       // Host tests.
     }
@@ -256,10 +365,17 @@ class SpeechService extends ChangeNotifier {
     await bargeIn();
     _onDictationUpdate = onResult;
     partialTranscript = '';
+    lastSttErrorCode = null;
     if (sttBackend == SpeechBackendKind.neuralLiteRt && neuralSttInstalled) {
       dictating = true;
-      notifyListeners();
-      await startRecording(maxSeconds: 25);
+      _safeNotify();
+      try {
+        await startRecording(maxSeconds: 25);
+      } catch (_) {
+        dictating = false;
+        _safeNotify();
+        rethrow;
+      }
       return;
     }
     try {
@@ -267,10 +383,17 @@ class SpeechService extends ChangeNotifier {
         'locale': localeTag,
       });
       dictating = true;
-      notifyListeners();
+      _safeNotify();
+    } on MissingPluginException {
+      dictating = false;
+      _safeNotify();
+      throw const AppProblem(
+        Problem.speechUnavailable,
+        'Offline dictation is unavailable on this platform',
+      );
     } on PlatformException catch (e) {
       dictating = false;
-      notifyListeners();
+      _safeNotify();
       if (e.code == 'micPermissionDenied') {
         throw const AppProblem(Problem.micPermissionDenied);
       }
@@ -283,27 +406,30 @@ class SpeechService extends ChangeNotifier {
     if (sttBackend == SpeechBackendKind.neuralLiteRt && recording) {
       final wavPath = await stopRecording();
       dictating = false;
-      notifyListeners();
+      _safeNotify();
       if (wavPath == null) return null;
-      final text = await transcribeWavWithNeuralStt(
-        wavPath,
-        language: language,
-      );
       final clip = File(wavPath);
-      if (await clip.exists()) await clip.delete();
+      final String? text;
+      try {
+        text = await transcribeWavWithNeuralStt(wavPath, language: language);
+      } finally {
+        if (await clip.exists()) {
+          await clip.delete();
+        }
+      }
       if (text != null) {
         partialTranscript = text;
         _onDictationUpdate?.call(text, true);
-        notifyListeners();
+        _safeNotify();
       }
       return text;
     }
     dictating = false;
-    notifyListeners();
+    _safeNotify();
     try {
       await _channel.invokeMethod<void>('stopDictation');
-    } on PlatformException {
-      // Ignore stop race.
+    } on PlatformException catch (error) {
+      appLog('speech', 'stopDictation failed', error: error);
     } on MissingPluginException {
       // Host tests.
     }
@@ -317,8 +443,10 @@ class SpeechService extends ChangeNotifier {
   }) async {
     try {
       final bytes = await File(wavPath).readAsBytes();
-      // Skip 44-byte RIFF WAV header to get raw 16-bit LE mono PCM.
-      final pcm = bytes.length > 44 ? Uint8List.sublistView(bytes, 44) : bytes;
+      final pcm = _extractWavPcm(bytes);
+      if (pcm.isEmpty) {
+        throw const FormatException('Recorded WAV contains no PCM audio frames');
+      }
       _neuralStt ??= await edge.FlutterEdgeAi.getActiveStt();
       final transcript = await _neuralStt!.transcribe(pcm, language: language);
       return transcript.trim();
@@ -332,13 +460,13 @@ class SpeechService extends ChangeNotifier {
     if (installingSpeechModel) return;
     installingSpeechModel = true;
     speechInstallProgress = 0;
-    notifyListeners();
+    _safeNotify();
     try {
       await edge.FlutterEdgeAi.installStt()
           .fromCatalog(LiteRtSpeechModels.moonshineTiny.i8)
           .withProgress((p) {
             speechInstallProgress = (p / 100).clamp(0.0, 1.0);
-            notifyListeners();
+            _safeNotify();
           })
           .install();
       neuralSttInstalled = true;
@@ -347,7 +475,7 @@ class SpeechService extends ChangeNotifier {
       throw AppProblem(Problem.downloadFailed, e.toString());
     } finally {
       installingSpeechModel = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -356,13 +484,13 @@ class SpeechService extends ChangeNotifier {
     if (installingSpeechModel) return;
     installingSpeechModel = true;
     speechInstallProgress = 0;
-    notifyListeners();
+    _safeNotify();
     try {
       await edge.FlutterEdgeAi.installTts()
           .fromCatalog(LiteRtSpeechModels.matchaTts.bundle)
           .withProgress((p) {
             speechInstallProgress = (p / 100).clamp(0.0, 1.0);
-            notifyListeners();
+            _safeNotify();
           })
           .install();
       neuralTtsInstalled = true;
@@ -371,7 +499,7 @@ class SpeechService extends ChangeNotifier {
       throw AppProblem(Problem.downloadFailed, e.toString());
     } finally {
       installingSpeechModel = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -380,7 +508,14 @@ class SpeechService extends ChangeNotifier {
   void onStreamingDelta(String delta, {required String localeTag}) {
     if (!autoSpeak) return;
     for (final sentence in _streamBuffer.push(delta)) {
-      unawaited(speak(sentence, localeTag: localeTag, queue: true));
+      unawaited(
+        speak(sentence, localeTag: localeTag, queue: true).catchError((
+          Object err,
+          StackTrace st,
+        ) {
+          appLog('speech', 'Streaming TTS utterance failed', error: err, stackTrace: st);
+        }),
+      );
     }
   }
 
@@ -392,7 +527,94 @@ class SpeechService extends ChangeNotifier {
     }
     final tail = _streamBuffer.flush();
     if (tail != null) {
-      unawaited(speak(tail, localeTag: localeTag, queue: true));
+      unawaited(
+        speak(tail, localeTag: localeTag, queue: true).catchError((
+          Object err,
+          StackTrace st,
+        ) {
+          appLog('speech', 'Final TTS utterance failed', error: err, stackTrace: st);
+        }),
+      );
+    }
+  }
+
+  void _clearNeuralTtsQueue() {
+    while (_neuralTtsQueue.isNotEmpty) {
+      final entry = _neuralTtsQueue.removeFirst();
+      if (!entry.done.isCompleted) entry.done.complete();
+    }
+  }
+
+  Future<void> _drainNeuralTtsQueue() async {
+    if (_drainingNeuralTts) return;
+    _drainingNeuralTts = true;
+    try {
+      while (_neuralTtsQueue.isNotEmpty && !_disposed) {
+        final item = _neuralTtsQueue.removeFirst();
+        if (item.epoch != _speakEpoch) {
+          if (!item.done.isCompleted) item.done.complete();
+          continue;
+        }
+        try {
+          speaking = true;
+          _safeNotify();
+          _neuralTts ??= await edge.FlutterEdgeAi.getActiveTts();
+          if (item.epoch != _speakEpoch || _disposed) {
+            if (!item.done.isCompleted) item.done.complete();
+            continue;
+          }
+          final pcm = await _neuralTts!.synthesize(item.text);
+          if (item.epoch != _speakEpoch || _disposed) {
+            if (!item.done.isCompleted) item.done.complete();
+            continue;
+          }
+          await _channel.invokeMethod<void>('playPcm', {
+            'pcm': pcm,
+            'sampleRate': _neuralTts!.sampleRate,
+          });
+          if (!item.done.isCompleted) item.done.complete();
+        } catch (e, stack) {
+          appLog('speech', 'Neural TTS fallback to system TTS', error: e, stackTrace: stack);
+          if (item.epoch == _speakEpoch && !_disposed) {
+            try {
+              await _speakSystem(item.text, localeTag: item.localeTag, queue: true);
+              if (!item.done.isCompleted) item.done.complete();
+            } catch (sysErr, sysStack) {
+              if (!item.done.isCompleted) item.done.completeError(sysErr, sysStack);
+            }
+          } else {
+            if (!item.done.isCompleted) item.done.complete();
+          }
+        }
+      }
+    } finally {
+      _drainingNeuralTts = false;
+      if (_neuralTtsQueue.isEmpty) {
+        speaking = false;
+        _safeNotify();
+      }
+    }
+  }
+
+  Future<void> _speakSystem(
+    String cleaned, {
+    required String localeTag,
+    required bool queue,
+  }) async {
+    try {
+      await _channel.invokeMethod<void>('speak', {
+        'text': cleaned,
+        'locale': localeTag,
+        'rate': speechRate,
+        'queue': queue,
+      });
+    } on PlatformException catch (e) {
+      speaking = false;
+      _safeNotify();
+      throw AppProblem(Problem.speechUnavailable, e.message);
+    } on MissingPluginException {
+      speaking = false;
+      _safeNotify();
     }
   }
 
@@ -407,44 +629,33 @@ class SpeechService extends ChangeNotifier {
     if (ttsBackend == SpeechBackendKind.neuralLiteRt &&
         neuralTtsInstalled &&
         localeTag.startsWith('en')) {
-      try {
-        speaking = true;
-        notifyListeners();
-        _neuralTts ??= await edge.FlutterEdgeAi.getActiveTts();
-        final pcm = await _neuralTts!.synthesize(cleaned);
-        await _channel.invokeMethod<void>('playPcm', {
-          'pcm': pcm,
-          'sampleRate': _neuralTts!.sampleRate,
-        });
-        speaking = false;
-        notifyListeners();
-        return;
-      } catch (e) {
-        debugPrint('Neural TTS fallback to system TTS: $e');
+      if (!queue) {
+        _speakEpoch++;
+        _clearNeuralTtsQueue();
       }
+      final done = Completer<void>();
+      _neuralTtsQueue.add((
+        text: cleaned,
+        localeTag: localeTag,
+        epoch: _speakEpoch,
+        done: done,
+      ));
+      unawaited(_drainNeuralTtsQueue());
+      return done.future;
     }
-    try {
-      await _channel.invokeMethod<void>('speak', {
-        'text': cleaned,
-        'locale': localeTag,
-        'rate': speechRate,
-        'queue': queue,
-      });
-    } on PlatformException catch (e) {
-      throw AppProblem(Problem.speechUnavailable, e.message);
-    } on MissingPluginException {
-      // Host tests.
-    }
+    await _speakSystem(cleaned, localeTag: localeTag, queue: queue);
   }
 
   Future<void> stopSpeaking() async {
+    _speakEpoch++;
+    _clearNeuralTtsQueue();
     _streamBuffer.clear();
     speaking = false;
-    notifyListeners();
+    _safeNotify();
     try {
       await _channel.invokeMethod<void>('stopSpeaking');
-    } on PlatformException {
-      // Ignore cleanup race.
+    } on PlatformException catch (error) {
+      appLog('speech', 'stopSpeaking failed', error: error);
     } on MissingPluginException {
       // Host tests.
     }
@@ -454,28 +665,30 @@ class SpeechService extends ChangeNotifier {
     await stopSpeaking();
     activeClipPath = path;
     playingClip = true;
-    notifyListeners();
+    _safeNotify();
     try {
       await _channel.invokeMethod<void>('playFile', {'path': path});
-    } on PlatformException {
+    } on PlatformException catch (error) {
+      appLog('speech', 'playFile failed', error: error);
       playingClip = false;
       activeClipPath = null;
-      notifyListeners();
+      _safeNotify();
+      throw AppProblem(Problem.speechUnavailable, error.message);
     } on MissingPluginException {
       playingClip = false;
       activeClipPath = null;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
   Future<void> stopPlayback() async {
     playingClip = false;
     activeClipPath = null;
-    notifyListeners();
+    _safeNotify();
     try {
       await _channel.invokeMethod<void>('stopPlayback');
-    } on PlatformException {
-      // Ignore.
+    } on PlatformException catch (error) {
+      appLog('speech', 'stopPlayback failed', error: error);
     } on MissingPluginException {
       // Host tests.
     }
@@ -483,6 +696,11 @@ class SpeechService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _speakEpoch++;
+    _clearNeuralTtsQueue();
+    _onDictationUpdate = null;
+    _channel.setMethodCallHandler(null);
     unawaited(_neuralStt?.close());
     unawaited(_neuralTts?.close());
     super.dispose();

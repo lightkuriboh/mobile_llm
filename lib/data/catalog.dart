@@ -16,6 +16,19 @@ class Artifact {
   bool acceptsImport(int size, String digest) =>
       (size == bytes && digest == sha) ||
       (alternateImport?.bytes == size && alternateImport?.sha == digest);
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Artifact &&
+          name == other.name &&
+          sha == other.sha &&
+          bytes == other.bytes &&
+          url == other.url &&
+          alternateImport == other.alternateImport;
+
+  @override
+  int get hashCode => Object.hash(name, sha, bytes, url, alternateImport);
 }
 
 enum ModelFamily {
@@ -88,9 +101,7 @@ class ChatModel {
   bool get supportsNpu => format == ModelFormat.liteRtLm;
 
   bool get supportsGpu =>
-      format == ModelFormat.gguf ||
-      format == ModelFormat.liteRtLm ||
-      format == ModelFormat.onnx;
+      format == ModelFormat.gguf || format == ModelFormat.liteRtLm;
 
   bool? mtpRequest(bool requested) => supportsMtp ? requested : null;
 
@@ -143,13 +154,19 @@ class ChatModel {
   };
 
   factory ChatModel.fromJson(Map<String, dynamic> json) {
+    final id = (json['id'] as String?)?.trim() ?? '';
+    final weightsName = (json['weightsName'] as String?)?.trim() ?? '';
+    if (id.isEmpty || weightsName.isEmpty) {
+      throw const FormatException('Invalid serialized ChatModel record');
+    }
+    final label = (json['label'] as String?)?.trim();
     final projectorName = json['projectorName'] as String?;
     final tokenizerName = json['tokenizerName'] as String?;
     return ChatModel(
-      json['id'] as String,
-      json['label'] as String,
+      id,
+      (label == null || label.isEmpty) ? id : label,
       Artifact(
-        json['weightsName'] as String,
+        weightsName,
         (json['weightsSha'] as String?) ?? '',
         (json['weightsBytes'] as num?)?.toInt() ?? 0,
       ),

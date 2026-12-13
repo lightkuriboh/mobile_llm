@@ -1,17 +1,20 @@
 // Headless Mode A on-device profiler harness for Desktop Mobile LLM Profiler.
 //
 // Build & install on an attached Android phone:
-//   flutter build apk --release --target-platform android-arm64 -t tool/profiler_harness.dart
+//   flutter build apk --profile --target-platform android-arm64 -t tool/profiler_harness.dart
 //   adb install -r build/app/outputs/flutter-apk/app-release.apk
 //
 // Desktop daemon connects automatically via:
 //   adb -s <serial> forward tcp:<host_port> tcp:18765
+import 'dart:async';
 import 'dart:convert';
 import 'dart:developer' as developer;
 import 'dart:io';
 
+import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:path_provider/path_provider.dart';
+import 'package:mobile_llm_app/application/app_log.dart';
 import 'package:mobile_llm_app/data/artifacts.dart';
 import 'package:mobile_llm_app/data/catalog.dart';
 import 'package:mobile_llm_app/data/chat_store.dart';
@@ -19,8 +22,11 @@ import 'package:mobile_llm_app/inference/engine_runtime.dart';
 import 'package:mobile_llm_app/inference/runtime.dart';
 import 'package:mobile_llm_app/inference/system_health.dart';
 import 'package:mobile_llm_app/security/proprietary_vault.dart';
+import 'package:path_provider/path_provider.dart';
 
 const int _harnessPort = 18765;
+
+bool _runInFlight = false;
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -43,22 +49,41 @@ void main() async {
 
   final vault = const ProprietaryVaultService();
   final files = ArtifactStore(modelDir, vault: vault);
-  final runtime = createNativeRuntime(files);
 
-  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, _harnessPort);
-  debugPrint('PocketProfilerHarness listening on 127.0.0.1:$_harnessPort');
-
-  await for (final request in server) {
+  // Load any sideloaded custom / proprietary models persisted in Pocket Chat's DB.
+  final dbFile = File('${support.path}/chat.sqlite');
+  if (await dbFile.exists()) {
+    final db = ChatStore(NativeDatabase(dbFile));
     try {
-      await _handleRequest(request, files, runtime, vault);
+      files.setCustomModels(await db.customModels());
     } catch (error, stack) {
-      debugPrint('Harness error: $error\n$stack');
-      await _writeJson(request.response, HttpStatus.internalServerError, {
-        'status': 'error',
-        'error': error.toString(),
-      });
+      appLog('harness', 'Failed reading custom_models from chat.sqlite', error: error, stackTrace: stack);
+    } finally {
+      await db.close();
     }
   }
+
+  final runtime = createNativeRuntime(files);
+  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, _harnessPort);
+  if (kDebugMode) {
+    debugPrint('PocketProfilerHarness listening on 127.0.0.1:$_harnessPort');
+  }
+
+  // Dispatch lightweight routes (/health, /device, /models, /stop) concurrently
+  // so health probes and cancellation never block behind an active /run turn.
+  server.listen((request) {
+    unawaited(() async {
+      try {
+        await _handleRequest(request, files, runtime, vault);
+      } catch (error, stack) {
+        appLog('harness', 'Request handler error', error: error, stackTrace: stack);
+        await _safeWriteJson(request.response, HttpStatus.internalServerError, {
+          'status': 'error',
+          'error': error.toString(),
+        });
+      }
+    }());
+  });
 }
 
 Future<void> _handleRequest(
@@ -69,9 +94,10 @@ Future<void> _handleRequest(
 ) async {
   final path = request.uri.path;
   if (request.method == 'GET' && path == '/health') {
-    await _writeJson(request.response, HttpStatus.ok, {
+    await _safeWriteJson(request.response, HttpStatus.ok, {
       'status': 'ok',
-      'harnessVersion': '0.1.0',
+      'harnessVersion': '0.2.0',
+      'busy': _runInFlight,
       'engines': [for (final e in InferenceEngine.values) e.name],
     });
     return;
@@ -83,10 +109,11 @@ Future<void> _handleRequest(
     AttestationReport? att;
     try {
       att = await vault.attest();
-    } catch (_) {
+    } catch (error, stack) {
+      appLog('harness', 'Device attestation unavailable', error: error, stackTrace: stack);
       att = null;
     }
-    await _writeJson(request.response, HttpStatus.ok, {
+    await _safeWriteJson(request.response, HttpStatus.ok, {
       'hardware': hw == null
           ? null
           : {
@@ -118,7 +145,7 @@ Future<void> _handleRequest(
   }
 
   if (request.method == 'GET' && path == '/models') {
-    await _writeJson(request.response, HttpStatus.ok, {
+    await _safeWriteJson(request.response, HttpStatus.ok, {
       'models': [
         for (final m in files.allModels)
           {
@@ -132,21 +159,39 @@ Future<void> _handleRequest(
     return;
   }
 
+  if (request.method == 'POST' && path == '/stop') {
+    await runtime.stop();
+    await _safeWriteJson(request.response, HttpStatus.ok, {'stopped': true});
+    return;
+  }
+
   if (request.method == 'POST' && path == '/unload') {
     await runtime.unload();
-    await _writeJson(request.response, HttpStatus.ok, {'unloaded': true});
+    await _safeWriteJson(request.response, HttpStatus.ok, {'unloaded': true});
     return;
   }
 
   if (request.method == 'POST' && path == '/run') {
-    final body = await utf8.decoder.bind(request).join();
-    final json = jsonDecode(body) as Map<String, dynamic>;
-    final result = await _executeRun(json, files, runtime);
-    await _writeJson(request.response, HttpStatus.ok, result);
+    if (_runInFlight) {
+      await _safeWriteJson(request.response, HttpStatus.conflict, {
+        'status': 'error',
+        'error': 'Another inference turn is already executing',
+      });
+      return;
+    }
+    _runInFlight = true;
+    try {
+      final body = await utf8.decoder.bind(request).join();
+      final json = jsonDecode(body) as Map<String, dynamic>;
+      final result = await _executeRun(json, files, runtime);
+      await _safeWriteJson(request.response, HttpStatus.ok, result);
+    } finally {
+      _runInFlight = false;
+    }
     return;
   }
 
-  await _writeJson(request.response, HttpStatus.notFound, {
+  await _safeWriteJson(request.response, HttpStatus.notFound, {
     'error': 'Unknown route ${request.method} $path',
   });
 }
@@ -159,9 +204,11 @@ Future<Map<String, Object?>> _executeRun(
   final modelId = payload['modelId'] as String;
   final model = files.allModels.firstWhere(
     (m) => m.id == modelId,
-    orElse: () => throw StateError('Model not found in Pocket Chat catalog: $modelId'),
+    orElse: () =>
+        throw StateError('Model not found in Pocket Chat catalog: $modelId'),
   );
-  if (payload['coldReload'] == true) {
+  final coldReload = payload['coldReload'] == true;
+  if (coldReload) {
     await runtime.unload();
   }
 
@@ -211,52 +258,104 @@ Future<Map<String, Object?>> _executeRun(
   ];
   final images = (payload['images'] as List?)?.cast<String>() ?? const [];
   final audio = (payload['audio'] as List?)?.cast<String>() ?? const [];
+  if (images.length > 1 || audio.length > 1) {
+    throw ArgumentError(
+      'Mode A harness currently supports at most 1 image and 1 audio clip per turn',
+    );
+  }
   final prompt = (payload['prompt'] as String?) ?? '';
-  final sampleMs = ((payload['sampleIntervalMs'] as num?)?.toInt() ?? 250).clamp(100, 2000);
+  final sampleMs = ((payload['sampleIntervalMs'] as num?)?.toInt() ?? 250)
+      .clamp(100, 2000);
 
-  final healthService = SystemHealthService(interval: Duration(milliseconds: sampleMs));
-  final healthSession = await healthService.startSession();
+  final healthService = SystemHealthService(
+    interval: Duration(milliseconds: sampleMs),
+  );
+  final phaseMarkers = <Map<String, Object?>>[];
   final watch = Stopwatch()..start();
+  final healthSession = await healthService.startSession();
+  double? loadMs;
   double? ttftMs;
+  double? lastTokenMs;
   final tokenTimestampsMs = <double>[];
   final answer = StringBuffer();
-  final phaseMarkers = <Map<String, Object?>>[];
+  List<HealthSample> samples = const [];
 
-  developer.Timeline.startSync('mllm_prefill');
-  var inDecode = false;
   try {
-    await for (final delta in runtime.answer(
-      model,
-      profile,
-      history,
-      prompt,
-      images.firstOrNull,
-      audio: audio.firstOrNull,
-    )) {
-      final nowMs = watch.elapsedMicroseconds / 1000.0;
-      if (delta.isNotEmpty) {
-        if (!inDecode) {
-          inDecode = true;
-          ttftMs = nowMs;
-          developer.Timeline.finishSync();
-          phaseMarkers.add({'name': 'mllm_prefill', 'start_ms': 0.0, 'end_ms': nowMs});
-          developer.Timeline.startSync('mllm_decode_loop');
-        }
-        tokenTimestampsMs.add(nowMs);
-        answer.write(delta);
+    // Separate cold model preload timing from prompt prefill/TTFT when needed.
+    final needsLoad =
+        coldReload || runtime.residentModel.value?.modelId != model.id;
+    if (needsLoad) {
+      final loadStart = watch.elapsedMicroseconds / 1000.0;
+      final loadTask = developer.TimelineTask()..start('mllm_model_load');
+      try {
+        await runtime.preload(model, profile);
+      } finally {
+        loadTask.finish();
       }
+      final loadEnd = watch.elapsedMicroseconds / 1000.0;
+      loadMs = loadEnd - loadStart;
+      phaseMarkers.add({
+        'name': 'mllm_model_load',
+        'start_ms': loadStart,
+        'end_ms': loadEnd,
+      });
+    }
+
+    final inferStartMs = watch.elapsedMicroseconds / 1000.0;
+    final prefillTask = developer.TimelineTask()..start('mllm_prefill');
+    developer.TimelineTask? decodeTask;
+    var inDecode = false;
+    try {
+      await for (final delta in runtime.answer(
+        model,
+        profile,
+        history,
+        prompt,
+        images.firstOrNull,
+        audio: audio.firstOrNull,
+      )) {
+        final nowMs = watch.elapsedMicroseconds / 1000.0;
+        if (delta.isNotEmpty) {
+          if (!inDecode) {
+            inDecode = true;
+            ttftMs = nowMs - inferStartMs;
+            prefillTask.finish();
+            phaseMarkers.add({
+              'name': 'mllm_prefill',
+              'start_ms': inferStartMs,
+              'end_ms': nowMs,
+            });
+            decodeTask = developer.TimelineTask()..start('mllm_decode_loop');
+          }
+          lastTokenMs = nowMs;
+          tokenTimestampsMs.add(nowMs);
+          answer.write(delta);
+        }
+      }
+    } finally {
+      if (!inDecode) {
+        prefillTask.finish();
+      }
+      decodeTask?.finish();
+    }
+    watch.stop();
+    if (inDecode && lastTokenMs != null) {
+      phaseMarkers.add({
+        'name': 'mllm_decode_loop',
+        'start_ms': inferStartMs + (ttftMs ?? 0.0),
+        'end_ms': lastTokenMs,
+      });
     }
   } finally {
-    developer.Timeline.finishSync();
+    samples = await healthSession.finish();
   }
-  watch.stop();
 
   final elapsedMs = watch.elapsedMicroseconds / 1000.0;
-  if (ttftMs != null) {
-    phaseMarkers.add({'name': 'mllm_decode_loop', 'start_ms': ttftMs, 'end_ms': elapsedMs});
-  }
-  final samples = await healthSession.finish();
   final m = runtime.lastMetrics;
+  final healthSummary = HealthSummary.of(samples);
+  final decodeMs = (tokenTimestampsMs.length >= 2)
+      ? tokenTimestampsMs.last - tokenTimestampsMs.first
+      : null;
 
   return {
     'status': 'complete',
@@ -268,10 +367,14 @@ Future<Map<String, Object?>> _executeRun(
     'healthSamples': [for (final s in samples) s.toJson()],
     'metrics': {
       'backend': m?.backend ?? profile.backend,
+      'loadMs': loadMs ?? runtime.lastLoadMs,
+      'decryptMs': runtime.lastDecryptMs,
+      'loraSwapMs': runtime.lastLoraSwapMs,
       'inputTokens': m?.inputTokens,
       'cachedPromptTokens': m?.cachedPromptTokens,
       'outputTokens': m?.outputTokens,
       'prefillMs': m?.prefillMs,
+      'decodeMs': decodeMs,
       'engineTtftMs': m?.engineTtftMs,
       'tokensPerSecond': m?.tokensPerSecond,
       'speculativeMode': m?.speculativeMode ?? profile.effectiveSpeculativeMode,
@@ -279,16 +382,24 @@ Future<Map<String, Object?>> _executeRun(
       'acceptedDraftTokens': m?.acceptedDraftTokens,
       'acceptanceRatePct': m?.acceptanceRate,
       'loraId': m?.loraId ?? profile.loraId,
-      'peakRssMb': m?.peakRssMb,
-      'thermalStatus': m?.thermalStatus,
-      'batteryTempC': m?.batteryTempC,
+      'peakRssMb': healthSummary?.peakAppRssMb ?? m?.peakRssMb,
+      'thermalStatus': healthSummary?.lastThermalStatus ?? m?.thermalStatus,
+      'batteryTempC': healthSummary?.peakTempC ?? m?.batteryTempC,
     },
   };
 }
 
-Future<void> _writeJson(HttpResponse response, int status, Object body) async {
-  response.statusCode = status;
-  response.headers.contentType = ContentType.json;
-  response.write(jsonEncode(body));
-  await response.close();
+Future<void> _safeWriteJson(
+  HttpResponse response,
+  int status,
+  Object body,
+) async {
+  try {
+    response.statusCode = status;
+    response.headers.contentType = ContentType.json;
+    response.write(jsonEncode(body));
+    await response.close();
+  } catch (error, stack) {
+    appLog('harness', 'Failed writing HTTP response', error: error, stackTrace: stack);
+  }
 }

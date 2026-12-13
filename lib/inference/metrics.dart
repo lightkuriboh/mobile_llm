@@ -138,8 +138,16 @@ class InferenceRun {
   String toCsvRow() {
     String cell(Object? value) {
       if (value == null) return '';
-      final text = value.toString();
-      if (text.contains(',') || text.contains('"') || text.contains('\n')) {
+      var text = value.toString();
+      if (text.isNotEmpty &&
+          const {'=', '+', '-', '@', '\t', '\r'}.contains(text[0]) &&
+          num.tryParse(text) == null) {
+        text = "'$text";
+      }
+      if (text.contains(',') ||
+          text.contains('"') ||
+          text.contains('\n') ||
+          text.contains('\r')) {
         return '"${text.replaceAll('"', '""')}"';
       }
       return text;

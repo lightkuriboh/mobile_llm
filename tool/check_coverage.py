@@ -6,11 +6,14 @@ from collections import defaultdict
 from pathlib import Path
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", nargs="?", type=Path, default=Path("coverage/lcov.info"))
     parser.add_argument("--minimum", type=float, default=90)
     args = parser.parse_args()
+
+    if not args.report.is_file():
+        parser.exit(1, f"Coverage report not found: {args.report}\n")
 
     root = Path(__file__).resolve().parent.parent
     sources = {
@@ -20,10 +23,12 @@ def main():
     }
     counts = defaultdict(dict)
     current = None
-    for line in args.report.read_text().splitlines():
+    for line in args.report.read_text(encoding="utf-8").splitlines():
         if line.startswith("SF:"):
             path = (root / line[3:]).resolve()
             current = path.relative_to(root) if path.is_relative_to(root) else None
+        elif line == "end_of_record":
+            current = None
         elif line.startswith("DA:") and current in sources:
             number, hits, *_ = line[3:].split(",")
             counts[current][number] = counts[current].get(number, 0) + int(hits)

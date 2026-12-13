@@ -1,7 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/foundation.dart'
-    show ValueListenable, ValueNotifier, debugPrint;
+import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
 import 'package:flutter_edge_ai/flutter_edge_ai.dart' as edge;
 import 'package:flutter_edge_ai_litertlm/flutter_edge_ai_litertlm.dart';
 import 'package:flutter_edge_ai_onnx/flutter_edge_ai_onnx.dart';
@@ -12,6 +11,7 @@ import 'package:flutter_edge_ai_litertlm/src/adapter/ffi_inference_model.dart'
     show FfiInferenceModelSession;
 import 'package:litertlm_dart/internal.dart' show conversationHandle;
 
+import '../application/app_log.dart';
 import '../application/app_problem.dart';
 import '../data/artifacts.dart';
 import '../data/catalog.dart';
@@ -163,11 +163,13 @@ class LocalRuntime
     _initialized = true;
   }
 
-  edge.PreferredBackend _preferredBackend(String name) => switch (name) {
-    'gpu' => edge.PreferredBackend.gpu,
-    'npu' => edge.PreferredBackend.npu,
-    _ => edge.PreferredBackend.cpu,
-  };
+  edge.PreferredBackend _preferredBackend(String name) =>
+      switch (name.toLowerCase()) {
+        'gpu' || 'vulkan' || 'metal' || 'opencl' || 'cuda' =>
+          edge.PreferredBackend.gpu,
+        'npu' => edge.PreferredBackend.npu,
+        _ => edge.PreferredBackend.cpu,
+      };
 
   Future<edge.InferenceModel> _loadNativeModel(
     ChatModel model,
@@ -267,7 +269,7 @@ class LocalRuntime
         null,
       );
       if (chat == null || _stopped) {
-        _resident.value = null;
+        if (_stopped) await release();
         return;
       }
       _resident.value =
@@ -316,11 +318,14 @@ class LocalRuntime
       _model = null;
       _key = null;
       _resident.value = null;
-      await model?.close();
-      final ephemeral = _ephemeral;
-      _ephemeral = null;
-      if (ephemeral != null) {
-        await _vault.closeEphemeral(ephemeral.handleId);
+      try {
+        await model?.close();
+      } finally {
+        final ephemeral = _ephemeral;
+        _ephemeral = null;
+        if (ephemeral != null) {
+          await _vault.closeEphemeral(ephemeral.handleId);
+        }
       }
     }
   }
@@ -362,8 +367,9 @@ class LocalRuntime
     bool vision,
     bool audio,
     String? loraPath,
-    List<Exchange>? expectedWarmHistory,
-  ) async {
+    List<Exchange>? expectedWarmHistory, {
+    bool keepForTokenCount = false,
+  }) async {
     final key = (
       model: model.id,
       window: profile.window,
@@ -411,8 +417,9 @@ class LocalRuntime
     if (_stopped) return null;
     if (_chat != null &&
         _sessionKey == sessionKey &&
-        expectedWarmHistory != null &&
-        _sameHistory(_warmHistory, expectedWarmHistory)) {
+        (keepForTokenCount ||
+            (expectedWarmHistory != null &&
+                _sameHistory(_warmHistory, expectedWarmHistory)))) {
       return _chat;
     }
     await _closeChat();
@@ -499,6 +506,7 @@ class LocalRuntime
         contextWindow: profile.window,
       );
     }
+    var generationStarted = false;
     try {
       var chat = await _openOrReuseChat(
         model,
@@ -507,6 +515,7 @@ class LocalRuntime
         startWithAudio,
         loraPath,
         history,
+        keepForTokenCount: true,
       );
       if (chat == null || _stopped) return;
       _resident.value =
@@ -573,20 +582,23 @@ class LocalRuntime
         throw const AppProblem(Problem.audioUnavailable);
       }
       if (_stopped) return;
+      final capabilitiesMatch =
+          needsVision == startWithVision && needsAudio == startWithAudio;
       final warmHit =
-          needsVision == startWithVision &&
-          needsAudio == startWithAudio &&
-          _sameHistory(_warmHistory, orderedRetained);
+          capabilitiesMatch && _sameHistory(_warmHistory, orderedRetained);
       if (!warmHit) {
-        chat = await _openOrReuseChat(
-          model,
-          profile,
-          needsVision,
-          needsAudio,
-          loraPath,
-          null,
-        );
-        if (chat == null || _stopped) return;
+        // Avoid double openChat when we already have a fresh empty session with matching capabilities.
+        if (!capabilitiesMatch || _warmHistory.isNotEmpty) {
+          chat = await _openOrReuseChat(
+            model,
+            profile,
+            needsVision,
+            needsAudio,
+            loraPath,
+            null,
+          );
+          if (chat == null || _stopped) return;
+        }
         final replay = <edge.Message>[];
         for (final t in orderedRetained) {
           replay.add(await _user(t.question, t.image, t.audio));
@@ -595,6 +607,7 @@ class LocalRuntime
         if (replay.isNotEmpty) await chat.clearHistory(replayHistory: replay);
       }
       if (_stopped) return;
+      generationStarted = true;
       await chat.addQueryChunk(await _user(text, image, audio));
       if (_stopped) return;
       final answerBuffer = StringBuffer();
@@ -618,48 +631,71 @@ class LocalRuntime
             answer: answerBuffer.toString(),
           ),
         ];
-        edge.SessionMetrics? metrics;
+        int? inputTokens;
+        int? outputTokens;
         double? prefillMs;
+        double? engineTtftMs;
+        double? tokensPerSecond;
         try {
           final session = chat.session;
-          metrics = session.getSessionMetrics();
           if (session is FfiInferenceModelSession) {
-            final prefill = conversationHandle(session.conversation)
-                .getNativeBenchmark()
-                ?.prefill
-                .lastOrNull;
-            if (prefill != null && prefill.tokensPerSecond > 0) {
-              prefillMs = prefill.tokens * 1000 / prefill.tokensPerSecond;
+            final bench = conversationHandle(
+              session.conversation,
+            ).getNativeBenchmark();
+            final lastPrefill = bench?.prefill.lastOrNull;
+            final lastDecode = bench?.decode.lastOrNull;
+            if (lastPrefill != null) {
+              if (lastPrefill.tokens > 0) inputTokens = lastPrefill.tokens;
+              if (lastPrefill.tokensPerSecond > 0) {
+                prefillMs =
+                    lastPrefill.tokens * 1000 / lastPrefill.tokensPerSecond;
+              }
             }
+            if (lastDecode != null) {
+              if (lastDecode.tokens > 0) outputTokens = lastDecode.tokens;
+              if (lastDecode.tokensPerSecond > 0) {
+                tokensPerSecond = lastDecode.tokensPerSecond;
+              }
+            }
+            if (bench != null &&
+                bench.prefill.length == 1 &&
+                bench.timeToFirstTokenSeconds > 0) {
+              engineTtftMs = bench.timeToFirstTokenSeconds * 1000;
+            }
+          } else {
+            final metrics = session.getSessionMetrics();
+            if (metrics.inputTokens > 0) inputTokens = metrics.inputTokens;
+            if (metrics.outputTokens > 0) outputTokens = metrics.outputTokens;
+            engineTtftMs = metrics.timeToFirstTokenMs;
+            tokensPerSecond = metrics.tokensPerSecond;
           }
-        } catch (error) {
-          debugPrint('Engine metrics unavailable: ${error.runtimeType}');
+        } catch (error, stack) {
+          appLog('edge_ai', 'Engine metrics unavailable', error: error, stackTrace: stack);
         }
         lastMetrics = RuntimeMetrics(
           backend: backend ?? (model.format == ModelFormat.onnx ? 'ort' : null),
-          inputTokens: metrics != null && metrics.inputTokens > 0
-              ? metrics.inputTokens
-              : null,
-          outputTokens: metrics != null && metrics.outputTokens > 0
-              ? metrics.outputTokens
-              : null,
+          inputTokens: inputTokens,
+          outputTokens: outputTokens,
           prefillMs: prefillMs,
-          engineTtftMs: metrics?.timeToFirstTokenMs,
-          tokensPerSecond: metrics?.tokensPerSecond,
+          engineTtftMs: engineTtftMs,
+          tokensPerSecond: tokensPerSecond,
           speculativeMode: model.supportsMtp
               ? profile.effectiveSpeculativeMode
               : null,
           loraId: loraId,
         );
       }
-      if (_model != null) {
+    } catch (error) {
+      if (generationStarted || error is! AppProblem) {
+        await release();
+      }
+      rethrow;
+    } finally {
+      if (_model != null && _resident.value?.status == ResidentModelStatus.generating) {
         _resident.value = _resident.value?.copyWith(
           status: ResidentModelStatus.loaded,
         );
       }
-    } catch (_) {
-      await release();
-      rethrow;
     }
   }
 }

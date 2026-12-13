@@ -5,6 +5,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 
+import '../application/app_log.dart';
+
 /// A single lightweight point-in-time system health reading captured during
 /// inference without triggering UI redraws.
 class HealthSample {
@@ -85,7 +87,8 @@ class HealthSample {
           if (entry is Map)
             HealthSample.fromJson(Map<String, dynamic>.from(entry)),
       ];
-    } catch (_) {
+    } catch (error, stack) {
+      appLog('health', 'HealthSample.decodeList failed', error: error, stackTrace: stack);
       return const [];
     }
   }
@@ -239,16 +242,16 @@ class SystemHealthService {
           : await channel.invokeMethod<Map<Object?, Object?>>('sample');
     } on MissingPluginException {
       raw = null;
-    } catch (_) {
+    } catch (error, stack) {
+      appLog('health', 'Health snapshot failed', error: error, stackTrace: stack);
       raw = null;
     }
     if (raw == null) {
       final rssMb = ProcessInfo.currentRss / (1024 * 1024);
-      final maxRssMb = ProcessInfo.maxRss / (1024 * 1024);
       return HealthSample(
         tMs: tMs,
         appRssMb: rssMb,
-        peakRssMb: maxRssMb,
+        peakRssMb: rssMb,
       );
     }
     return HealthSample(
@@ -277,8 +280,8 @@ class SystemHealthService {
       }
     } on MissingPluginException {
       // Host / non-Android fallback.
-    } catch (_) {
-      // Ignore transient baseline reset errors.
+    } catch (error, stack) {
+      appLog('health', 'resetBaseline failed', error: error, stackTrace: stack);
     }
     final session = SystemHealthSession._(this);
     await session._start();
@@ -293,35 +296,54 @@ class SystemHealthSession {
   final Stopwatch _watch = Stopwatch();
   final List<HealthSample> _samples = [];
   Timer? _timer;
+  Future<void>? _activeCollect;
+  Future<List<HealthSample>>? _finishFuture;
   bool _inFlight = false;
   bool _stopped = false;
 
   Future<void> _start() async {
     _watch.start();
     await _collect();
+    if (_stopped) return;
     _timer = Timer.periodic(_service.interval, (_) {
       unawaited(_collect());
     });
   }
 
-  Future<void> _collect() async {
-    if (_stopped || _inFlight || _samples.length >= _service.maxSamples) return;
-    _inFlight = true;
-    try {
-      final sample = await _service.snapshot(tMs: _watch.elapsedMilliseconds);
-      if (sample != null && !_stopped) {
-        _samples.add(sample);
-      }
-    } finally {
-      _inFlight = false;
+  Future<void> _collect() {
+    if (_stopped || _inFlight || _samples.length >= _service.maxSamples) {
+      return Future<void>.value();
     }
+    _inFlight = true;
+    final future = () async {
+      try {
+        final sample = await _service.snapshot(tMs: _watch.elapsedMilliseconds);
+        if (sample != null && !_stopped) {
+          _samples.add(sample);
+        }
+      } finally {
+        _inFlight = false;
+        _activeCollect = null;
+      }
+    }();
+    _activeCollect = future;
+    return future;
   }
 
-  Future<List<HealthSample>> finish() async {
-    if (_stopped) return List.unmodifiable(_samples);
+  Future<List<HealthSample>> finish() {
+    if (_finishFuture != null) return _finishFuture!;
+    _finishFuture = _doFinish();
+    return _finishFuture!;
+  }
+
+  Future<List<HealthSample>> _doFinish() async {
     _timer?.cancel();
     _timer = null;
-    if (!_inFlight && _samples.length < _service.maxSamples) {
+    // Wait for any in-flight sample so we never drop the final peak reading.
+    final pending = _activeCollect;
+    if (pending != null) {
+      await pending;
+    } else if (_samples.length < _service.maxSamples) {
       final finalSample = await _service.snapshot(
         tMs: _watch.elapsedMilliseconds,
       );

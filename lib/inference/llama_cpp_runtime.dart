@@ -1,8 +1,11 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
 import 'package:llamadart/llamadart.dart' as llama;
 
+import '../application/app_log.dart';
 import '../application/app_problem.dart';
 import '../data/artifacts.dart';
 import '../data/catalog.dart';
@@ -147,15 +150,23 @@ class LlamaCppRuntime
 
   @override
   RuntimeMetrics? lastMetrics;
+  double? lastLoadMs;
+  double? lastDecryptMs;
+  double? lastLoraSwapMs;
 
   Future<int> _countTokensCached(
     LlamaSessionDriver driver,
     String modelId,
     String text,
   ) async {
-    final cacheKey = '$modelId|${text.length}|$text';
-    final cached = _tokenCountCache[cacheKey];
-    if (cached != null) return cached;
+    final digest = sha256.convert(utf8.encode(text)).toString();
+    final cacheKey = '$modelId|${text.length}|$digest';
+    final cached = _tokenCountCache.remove(cacheKey);
+    if (cached != null) {
+      // Re-insert at tail for true LRU eviction.
+      _tokenCountCache[cacheKey] = cached;
+      return cached;
+    }
     final count = await driver.countTokens(text);
     if (_tokenCountCache.length >= 256) {
       _tokenCountCache.remove(_tokenCountCache.keys.first);
@@ -170,8 +181,31 @@ class LlamaCppRuntime
     _ => llama.KvCacheType.f16,
   };
 
+  static bool _isGpuBackend(String raw) => const {
+    'gpu',
+    'vulkan',
+    'metal',
+    'opencl',
+    'cuda',
+  }.contains(raw.toLowerCase());
+
+  static llama.GpuBackend _preferredGpuBackend(String raw) {
+    final lower = raw.toLowerCase();
+    return switch (lower) {
+      'metal' => llama.GpuBackend.metal,
+      'vulkan' => llama.GpuBackend.vulkan,
+      'opencl' => llama.GpuBackend.opencl,
+      'cuda' => llama.GpuBackend.cuda,
+      'gpu' =>
+        (Platform.isIOS || Platform.isMacOS)
+            ? llama.GpuBackend.metal
+            : llama.GpuBackend.vulkan,
+      _ => llama.GpuBackend.cpu,
+    };
+  }
+
   llama.LlamaCppModelParams _modelParams(Profile profile, bool loadMtp) {
-    final wantGpu = profile.backend == 'gpu';
+    final wantGpu = _isGpuBackend(profile.backend);
     final kv = _kvType(profile.kvCacheType);
     final batch = profile.batchSize > 0 ? profile.batchSize : 0;
     final maxCores = Platform.numberOfProcessors;
@@ -182,9 +216,7 @@ class LlamaCppRuntime
       contextSize: profile.window,
       device: wantGpu ? llama.ComputeDevice.gpu : llama.ComputeDevice.cpu,
       gpuLayers: wantGpu ? llama.ModelParams.maxGpuLayers : 0,
-      preferredBackend: wantGpu
-          ? llama.GpuBackend.vulkan
-          : llama.GpuBackend.cpu,
+      preferredBackend: _preferredGpuBackend(profile.backend),
       flashAttention: profile.flashAttention
           ? llama.FlashAttention.enabled
           : llama.FlashAttention.disabled,
@@ -231,12 +263,15 @@ class LlamaCppRuntime
       );
       final driver = _createDriver();
       final params = _modelParams(profile, loadMtp);
+      final loadWatch = Stopwatch()..start();
+      lastDecryptMs = null;
       try {
         if (model.isProprietary) {
           final handle = await _vault.openEphemeral(
             model.id,
             policyOverride: model.proprietaryPolicy,
           );
+          lastDecryptMs = handle.decryptMs;
           try {
             await driver.setModelFromFileDescriptor(
               handle.fd,
@@ -259,6 +294,8 @@ class LlamaCppRuntime
             params,
           );
         }
+        loadWatch.stop();
+        lastLoadMs = loadWatch.elapsedMicroseconds / 1000.0;
         _driver = driver;
         _loadKey = key;
         _loadedProjector = null;
@@ -305,11 +342,17 @@ class LlamaCppRuntime
     LlamaSessionDriver driver,
     List<(String path, double scale)> target,
   ) async {
-    if (_sameLoras(_activeLoras, target)) return;
+    if (_sameLoras(_activeLoras, target)) {
+      lastLoraSwapMs = 0.0;
+      return;
+    }
+    final watch = Stopwatch()..start();
     await driver.clearLoras();
     for (final (path, scale) in target) {
       await driver.setLora(path, scale: scale);
     }
+    watch.stop();
+    lastLoraSwapMs = watch.elapsedMicroseconds / 1000.0;
     _activeLoras = List.unmodifiable(target);
   }
 
@@ -391,6 +434,9 @@ class LlamaCppRuntime
   }) async* {
     _stopped = false;
     lastMetrics = null;
+    lastLoadMs = 0.0;
+    lastDecryptMs = null;
+    lastLoraSwapMs = null;
     if (!files.ready(model)) {
       throw const AppProblem(Problem.installModelFirst);
     }
@@ -430,6 +476,7 @@ class LlamaCppRuntime
         (_loadedProjector != null &&
             history.any((t) => t.image != null || t.audio != null));
 
+    var generationStarted = false;
     try {
       var driver = await _ensureLoaded(
         model,
@@ -528,6 +575,7 @@ class LlamaCppRuntime
 
       llama.LlamaGenerationUsage? usage;
       var inThinking = false;
+      generationStarted = true;
       await for (final chunk in driver.create(
         messages,
         params: params,
@@ -541,17 +589,19 @@ class LlamaCppRuntime
         if (profile.enableThinking && chunk.thinking.isNotEmpty) {
           if (!inThinking) {
             inThinking = true;
-            yield '<think>\n';
+            yield '<think>\n${chunk.thinking}';
+          } else {
+            yield chunk.thinking;
           }
-          yield chunk.thinking;
         }
         final piece = chunk.text;
         if (piece.isNotEmpty) {
           if (inThinking) {
             inThinking = false;
-            yield '\n</think>\n\n';
+            yield '\n</think>\n\n$piece';
+          } else {
+            yield piece;
           }
-          yield piece;
         }
       }
       if (inThinking && !_stopped) {
@@ -562,8 +612,8 @@ class LlamaCppRuntime
         llama.BackendPerfContextData? perf;
         try {
           perf = await driver.getPerformanceContext();
-        } catch (_) {
-          // Optional native perf counters.
+        } catch (error, stack) {
+          appLog('llama', 'getPerformanceContext unavailable', error: error, stackTrace: stack);
         }
         final evalTokens = usage?.completionTokens ?? perf?.evalTokens;
         final evalMs = perf?.decodeMs ?? perf?.evalMs;
@@ -574,13 +624,15 @@ class LlamaCppRuntime
             usage.completionTokens > 0 &&
             usage.duration != null &&
             usage.duration!.inMicroseconds > 0) {
-          final decodeMicros =
-              usage.duration!.inMicroseconds -
-              (usage.timeToFirstToken?.inMicroseconds ?? 0);
-          final basis = decodeMicros > 0
-              ? decodeMicros
-              : usage.duration!.inMicroseconds;
-          tps = usage.completionTokens * 1000000 / basis;
+          final ttftUs = usage.timeToFirstToken?.inMicroseconds;
+          if (ttftUs != null && usage.completionTokens > 1) {
+            final decodeMicros = usage.duration!.inMicroseconds - ttftUs;
+            if (decodeMicros > 0) {
+              tps = (usage.completionTokens - 1) * 1000000 / decodeMicros;
+            }
+          } else if (ttftUs == null) {
+            tps = usage.completionTokens * 1000000 / usage.duration!.inMicroseconds;
+          }
         }
         lastMetrics = RuntimeMetrics(
           backend: _activeBackendName ?? profile.backend,
@@ -600,14 +652,18 @@ class LlamaCppRuntime
           loraId: loraSummaryId,
         );
       }
-      if (_driver != null) {
+    } catch (error) {
+      // Preserve healthy resident weights on recoverable pre-generation validation errors.
+      if (generationStarted || error is! AppProblem) {
+        await release();
+      }
+      rethrow;
+    } finally {
+      if (_driver != null && _resident.value?.status == ResidentModelStatus.generating) {
         _resident.value = _resident.value?.copyWith(
           status: ResidentModelStatus.loaded,
         );
       }
-    } catch (_) {
-      await release();
-      rethrow;
     }
   }
 

@@ -80,9 +80,16 @@ class ExecuTorchRuntime
       } else {
         weightsPath = files.file(model.weights).path;
       }
+      final tokenizer = model.tokenizer;
+      if (tokenizer == null) {
+        throw const AppProblem(
+          Problem.installModelFirst,
+          'ExecuTorch model requires a tokenizer file',
+        );
+      }
       _model = await _loadModel(
         weightsPath,
-        files.file(model.tokenizer!).path,
+        files.file(tokenizer).path,
       );
       _modelId = model.id;
       _resident.value = _resident.value?.copyWith(
@@ -129,18 +136,31 @@ class ExecuTorchRuntime
       status: ResidentModelStatus.generating,
       contextWindow: profile.window,
     );
-    runner.reset();
-    if (_stopped) return;
-    final prompt = formatExecuTorchPrompt(
-      model.family,
-      profile.prompt,
-      history,
-      text,
-    );
-    final watch = Stopwatch()..start();
-    double? firstTokenMs;
-    var pieces = 0;
+    var generationStarted = false;
     try {
+      runner.reset();
+      if (_stopped) return;
+      final charBudget = (profile.window - profile.output - 128) * 3;
+      var usedChars = profile.prompt.length + text.length;
+      final retained = <Exchange>[];
+      for (final turn in history.reversed) {
+        final cost = turn.question.length + turn.answer.length + 48;
+        if (charBudget > 0 && usedChars + cost > charBudget) break;
+        usedChars += cost;
+        retained.add(turn);
+      }
+      final prompt = formatExecuTorchPrompt(
+        model.family,
+        profile.prompt,
+        retained.reversed.toList(),
+        text,
+        enableThinking: profile.enableThinking,
+      );
+      final watch = Stopwatch()..start();
+      double? firstTokenMs;
+      double? lastTokenMs;
+      var pieces = 0;
+      generationStarted = true;
       await for (final piece in runner.generate(
         prompt,
         config: GenConfig(
@@ -156,31 +176,43 @@ class ExecuTorchRuntime
             .replaceAll('<|eot_id|>', '')
             .replaceAll('<end_of_turn>', '');
         if (visible.isNotEmpty) {
-          firstTokenMs ??= watch.elapsedMicroseconds / 1000;
+          final nowMs = watch.elapsedMicroseconds / 1000;
+          firstTokenMs ??= nowMs;
+          lastTokenMs = nowMs;
           pieces++;
           yield visible;
         }
       }
-      final totalMs = watch.elapsedMicroseconds / 1000;
-      final decodeMs = firstTokenMs != null && totalMs > firstTokenMs
-          ? totalMs - firstTokenMs
-          : totalMs;
-      lastMetrics = RuntimeMetrics(
-        backend: 'xnnpack',
-        outputTokens: pieces > 0 ? pieces : null,
-        engineTtftMs: firstTokenMs,
-        tokensPerSecond: pieces > 0 && decodeMs > 0
-            ? pieces * 1000 / decodeMs
-            : null,
-      );
-      if (_model != null) {
+      watch.stop();
+      if (!_stopped) {
+        final decodeMs =
+            firstTokenMs != null &&
+                lastTokenMs != null &&
+                lastTokenMs > firstTokenMs
+            ? lastTokenMs - firstTokenMs
+            : null;
+        final tps = pieces > 1 && decodeMs != null && decodeMs > 0
+            ? (pieces - 1) * 1000 / decodeMs
+            : null;
+        lastMetrics = RuntimeMetrics(
+          backend: 'xnnpack',
+          outputTokens: pieces > 0 ? pieces : null,
+          engineTtftMs: firstTokenMs,
+          tokensPerSecond: tps,
+        );
+      }
+    } catch (error) {
+      if (generationStarted || error is! AppProblem) {
+        await release();
+      }
+      rethrow;
+    } finally {
+      if (_model != null &&
+          _resident.value?.status == ResidentModelStatus.generating) {
         _resident.value = _resident.value?.copyWith(
           status: ResidentModelStatus.loaded,
         );
       }
-    } catch (_) {
-      await release();
-      rethrow;
     }
   }
 
@@ -196,11 +228,14 @@ class ExecuTorchRuntime
     _model = null;
     _modelId = null;
     _resident.value = null;
-    await runner?.dispose();
-    final ephemeral = _ephemeral;
-    _ephemeral = null;
-    if (ephemeral != null) {
-      await _vault.closeEphemeral(ephemeral.handleId);
+    try {
+      await runner?.dispose();
+    } finally {
+      final ephemeral = _ephemeral;
+      _ephemeral = null;
+      if (ephemeral != null) {
+        await _vault.closeEphemeral(ephemeral.handleId);
+      }
     }
   }
 }
@@ -209,15 +244,26 @@ String formatExecuTorchPrompt(
   ModelFamily family,
   String instruction,
   List<Exchange> history,
-  String text,
-) => switch (family) {
+  String text, {
+  bool enableThinking = false,
+}) => switch (family) {
   ModelFamily.llama3 => llama3Prompt(instruction, history, text),
   ModelFamily.gemma3 || ModelFamily.gemma4 =>
     gemmaPrompt(instruction, history, text),
-  _ => qwen3Prompt(instruction, history, text),
+  _ => qwen3Prompt(
+    instruction,
+    history,
+    text,
+    enableThinking: enableThinking,
+  ),
 };
 
-String qwen3Prompt(String instruction, List<Exchange> history, String text) {
+String qwen3Prompt(
+  String instruction,
+  List<Exchange> history,
+  String text, {
+  bool enableThinking = false,
+}) {
   String message(String role, String value) =>
       '<|im_start|>$role\n'
       '${value.replaceAll('<|im_start|>', '').replaceAll('<|im_end|>', '')}'
@@ -229,14 +275,21 @@ String qwen3Prompt(String instruction, List<Exchange> history, String text) {
       message('assistant', turn.answer),
     ],
     message('user', text),
-    '<|im_start|>assistant\n<think>\n\n</think>\n\n',
+    enableThinking
+        ? '<|im_start|>assistant\n'
+        : '<|im_start|>assistant\n<think>\n\n</think>\n\n',
   ].join();
 }
 
 String llama3Prompt(String instruction, List<Exchange> history, String text) {
-  String block(String role, String value) =>
-      '<|start_header_id|>$role<|end_header_id|>\n\n'
-      '${value.replaceAll('<|eot_id|>', '')}<|eot_id|>';
+  String block(String role, String value) {
+    final cleaned = value
+        .replaceAll('<|begin_of_text|>', '')
+        .replaceAll('<|start_header_id|>', '')
+        .replaceAll('<|end_header_id|>', '')
+        .replaceAll('<|eot_id|>', '');
+    return '<|start_header_id|>$role<|end_header_id|>\n\n$cleaned<|eot_id|>';
+  }
   return [
     '<|begin_of_text|>',
     if (instruction.isNotEmpty) block('system', instruction),
@@ -250,9 +303,12 @@ String llama3Prompt(String instruction, List<Exchange> history, String text) {
 }
 
 String gemmaPrompt(String instruction, List<Exchange> history, String text) {
-  String turnBlock(String role, String value) =>
-      '<start_of_turn>$role\n'
-      '${value.replaceAll('<end_of_turn>', '')}<end_of_turn>\n';
+  String turnBlock(String role, String value) {
+    final cleaned = value
+        .replaceAll('<start_of_turn>', '')
+        .replaceAll('<end_of_turn>', '');
+    return '<start_of_turn>$role\n$cleaned<end_of_turn>\n';
+  }
   final firstPrefix = instruction.isNotEmpty ? '$instruction\n\n' : '';
   return [
     if (history.isEmpty)

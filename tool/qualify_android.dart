@@ -1,15 +1,24 @@
 // Native device probe. See the operations guides for the fixture layout.
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:mobile_llm_app/data/artifacts.dart';
 import 'package:mobile_llm_app/data/catalog.dart';
 import 'package:mobile_llm_app/data/chat_store.dart';
 import 'package:mobile_llm_app/inference/engine_runtime.dart';
 import 'package:mobile_llm_app/l10n/app_localizations.dart';
+import 'package:path_provider/path_provider.dart';
+
+Future<(int, String)> _hashFileInIsolate(String path) => Isolate.run(() async {
+  final file = File(path);
+  final size = await file.length();
+  final digest = (await sha256.bind(file.openRead()).first).toString();
+  return (size, digest);
+});
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -26,18 +35,21 @@ void main() async {
   const backend = String.fromEnvironment('PROBE_BACKEND', defaultValue: 'cpu');
   const textOnly = bool.fromEnvironment('PROBE_TEXT_ONLY');
   const installed = bool.fromEnvironment('PROBE_USE_INSTALLED_MODELS');
+  final runId = DateTime.now().toUtc().toIso8601String();
   final support = await getApplicationSupportDirectory();
-  final root = Platform.isIOS
+  final extDir = Platform.isIOS ? null : await getExternalStorageDirectory();
+  final root = Platform.isIOS || extDir == null
       ? Directory('${support.path}/qualification')
-      : (await getExternalStorageDirectory())!;
+      : extDir;
   await root.create(recursive: true);
   final modelRoot = installed ? Directory('${support.path}/models') : root;
   final strings = lookupAppLocalizations(Locale(vietnamese ? 'vi' : 'en'));
   final report = File('${root.path}/results.jsonl');
   Future<void> record(Map<String, Object?> result) async {
-    debugPrint('Qualification ${jsonEncode(result)}');
+    final entry = {'runId': runId, ...result};
+    if (kDebugMode) debugPrint('Qualification ${jsonEncode(entry)}');
     await report.writeAsString(
-      '${jsonEncode(result)}\n',
+      '${jsonEncode(entry)}\n',
       mode: FileMode.append,
       flush: true,
     );
@@ -49,16 +61,21 @@ void main() async {
     if (mtp && !model.supportsMtp) {
       throw StateError('Select a drafter-equipped model with PROBE_MODEL.');
     }
-    for (final a in [model.weights, ?model.projector, ?model.tokenizer]) {
-      final file = store.file(a);
-      final sha = (await sha256.bind(file.openRead()).first).toString();
-      final size = await file.length();
-      final prepared = a.alternateImport;
-      if (prepared?.bytes == size && prepared?.preparedSha == sha) continue;
-      if (!a.acceptsImport(size, sha)) {
-        throw StateError('Incorrect digest for ${a.name}');
+    if (model.format == ModelFormat.onnx) {
+      if (!store.ready(model)) {
+        throw StateError('ONNX model directory incomplete for ${model.id}');
       }
-      await store.prepareVerifiedImport(a, file);
+    } else {
+      for (final a in [model.weights, ?model.projector, ?model.tokenizer]) {
+        final file = store.file(a);
+        final (size, sha) = await _hashFileInIsolate(file.path);
+        final prepared = a.alternateImport;
+        if (prepared?.bytes == size && prepared?.preparedSha == sha) continue;
+        if (!a.acceptsImport(size, sha)) {
+          throw StateError('Incorrect digest for ${a.name}');
+        }
+        await store.prepareVerifiedImport(a, file);
+      }
     }
     await record({
       'model': model.id,
@@ -82,6 +99,7 @@ void main() async {
       final answer = await runtime
           .answer(model, profile, [], question, null)
           .join();
+      watch.stop();
       final metrics = runtime.lastMetrics;
       await record({
         'question': question,
@@ -106,6 +124,7 @@ void main() async {
       final answer = await runtime
           .answer(model, profile, [], question, path)
           .join();
+      watch.stop();
       await record({
         'fixture': index,
         'question': question,
@@ -132,7 +151,11 @@ void main() async {
 
   try {
     final models = selection.isEmpty
-        ? [catalog.firstWhere((m) => store.has(m.weights) && store.vision(m))]
+        ? [
+            catalog.firstWhere(
+              (m) => store.ready(m) && (textOnly || store.vision(m)),
+            ),
+          ]
         : [
             for (final id in selection.split(','))
               catalog.firstWhere((m) => m.id == id),
@@ -146,5 +169,7 @@ void main() async {
     await record({'error': e.toString(), 'stack': stack.toString()});
   } finally {
     await runtime.release();
+    runtime.dispose();
+    store.dispose();
   }
 }

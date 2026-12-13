@@ -1,10 +1,13 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
-import '../data/chat_store.dart';
 import '../data/catalog.dart';
-import '../inference/runtime.dart';
+import '../data/chat_store.dart';
 import '../inference/metrics.dart';
+import '../inference/runtime.dart';
 import '../inference/system_health.dart';
+import 'app_log.dart';
 import 'app_problem.dart';
 
 class ConversationController extends ChangeNotifier {
@@ -18,9 +21,20 @@ class ConversationController extends ChangeNotifier {
   final ChatRuntime runtime;
   final SystemHealthService _healthService;
   bool busy = false, stopping = false;
+  bool _disposed = false;
   String live = '';
   InferenceRun? lastRun;
   int? lastAttemptId;
+
+  void _safeNotify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 
   void clearLastRun() {
     lastRun = null;
@@ -30,7 +44,7 @@ class ConversationController extends ChangeNotifier {
   Future<void> stop() async {
     if (!busy || stopping) return;
     stopping = true;
-    notifyListeners();
+    _safeNotify();
     await runtime.stop();
   }
 
@@ -51,19 +65,35 @@ class ConversationController extends ChangeNotifier {
     live = '';
     lastRun = null;
     lastAttemptId = null;
-    notifyListeners();
+    _safeNotify();
     int? attempt;
     final startedAt = DateTime.now();
     final elapsed = Stopwatch();
+    var hasStarted = false;
+    double elapsedMs = 0;
     double? ttftMs;
     SystemHealthSession? healthSession;
     List<HealthSample> healthSamples = const [];
+    Future<void>? pendingCheckpoint;
+    final buffer = StringBuffer();
+
     InferenceRun? run(String status, List<HealthSample> samples) {
-      if (!elapsed.isRunning) return null;
+      if (!hasStarted) return null;
       final source = runtime;
-      final metrics = status == 'complete' && source is MeasuredRuntime
+      var metrics = status == 'complete' && source is MeasuredRuntime
           ? (source as MeasuredRuntime).lastMetrics
           : null;
+      final healthSummary = HealthSummary.of(samples);
+      if (healthSummary != null) {
+        final base = metrics ?? const RuntimeMetrics();
+        metrics = base.copyWith(
+          peakRssMb: healthSummary.peakAppRssMb > 0
+              ? healthSummary.peakAppRssMb
+              : base.peakRssMb,
+          thermalStatus: base.thermalStatus ?? healthSummary.lastThermalStatus,
+          batteryTempC: healthSummary.peakTempC ?? base.batteryTempC,
+        );
+      }
       return InferenceRun(
         model: model.id,
         engine: model.engine.name,
@@ -77,11 +107,23 @@ class ConversationController extends ChangeNotifier {
         loraId: profile.loraId,
         startedAt: startedAt,
         status: status,
-        elapsedMs: elapsed.elapsedMicroseconds / 1000,
+        elapsedMs: elapsedMs,
         ttftMs: ttftMs,
         metrics: metrics ?? const RuntimeMetrics(),
         healthSamples: samples,
       );
+    }
+
+    Future<List<HealthSample>> finishHealth() async {
+      final session = healthSession;
+      healthSession = null;
+      if (session == null) return healthSamples;
+      try {
+        healthSamples = await session.finish();
+      } catch (error, stack) {
+        appLog('conversation', 'healthSession.finish failed', error: error, stackTrace: stack);
+      }
+      return healthSamples;
     }
 
     try {
@@ -111,9 +153,15 @@ class ConversationController extends ChangeNotifier {
       );
       attempt = pair.$2;
       await onSaved(pair.$1);
-      final timer = Stopwatch()..start();
+      final checkpointWatch = Stopwatch()..start();
+      final notifyWatch = Stopwatch()..start();
+      var notifiedFirst = false;
+      var dirtySinceNotify = false;
       if (!stopping) {
         healthSession = await _healthService.startSession();
+      }
+      if (!stopping) {
+        hasStarted = true;
         elapsed.start();
         await for (final delta in runtime.answer(
           model,
@@ -123,23 +171,43 @@ class ConversationController extends ChangeNotifier {
           image,
           audio: audio,
         )) {
-          if (stopping) continue;
+          if (stopping) break;
           if (delta.trim().isNotEmpty) {
             ttftMs ??= elapsed.elapsedMicroseconds / 1000;
           }
-          live += delta;
+          buffer.write(delta);
+          live = buffer.toString();
           onDelta?.call(delta);
-          notifyListeners();
-          if (timer.elapsedMilliseconds >= 500) {
-            await store.checkpoint(attempt, live, 'generating');
-            timer.reset();
+          if (!notifiedFirst || notifyWatch.elapsedMilliseconds >= 16) {
+            notifiedFirst = true;
+            dirtySinceNotify = false;
+            notifyWatch.reset();
+            _safeNotify();
+          } else {
+            dirtySinceNotify = true;
+          }
+          if (checkpointWatch.elapsedMilliseconds >= 500 &&
+              pendingCheckpoint == null) {
+            final snapshot = live;
+            final currentAttempt = attempt;
+            checkpointWatch.reset();
+            pendingCheckpoint = store
+                .checkpoint(currentAttempt, snapshot, 'generating')
+                .then<void>((_) {})
+                .catchError((Object err, StackTrace st) {
+                  appLog('conversation', 'Checkpoint write failed', error: err, stackTrace: st);
+                })
+                .whenComplete(() => pendingCheckpoint = null);
           }
         }
+        elapsed.stop();
+        elapsedMs = elapsed.elapsedMicroseconds / 1000;
+        if (dirtySinceNotify) _safeNotify();
       }
-      if (healthSession != null) {
-        healthSamples = await healthSession.finish();
-        healthSession = null;
+      if (pendingCheckpoint != null) {
+        await pendingCheckpoint;
       }
+      await finishHealth();
       if (!stopping && live.trim().isEmpty) {
         throw const AppProblem(Problem.emptyAnswer);
       }
@@ -148,31 +216,38 @@ class ConversationController extends ChangeNotifier {
       lastRun = completedRun;
       lastAttemptId = attempt;
       await store.finish(attempt, live, status, run: completedRun);
-    } catch (e) {
-      if (healthSession != null) {
-        healthSamples = await healthSession.finish();
-        healthSession = null;
+    } catch (e, stack) {
+      if (elapsed.isRunning) {
+        elapsed.stop();
+        elapsedMs = elapsed.elapsedMicroseconds / 1000;
       }
+      if (pendingCheckpoint != null) {
+        await pendingCheckpoint;
+      }
+      await finishHealth();
       if (attempt == null) rethrow;
-      if (!stopping && e is! AppProblem) debugPrint(e.toString());
+      if (!stopping && e is! AppProblem) {
+        appLog('conversation', 'Generation failed', error: e, stackTrace: stack);
+      }
       final status = stopping ? 'stopped' : 'failed';
       final detail = stopping
           ? null
           : (e is AppProblem ? e.detail : e.toString());
+      final failedRun = run(status, healthSamples);
+      lastRun = failedRun;
+      lastAttemptId = attempt;
       await store.finish(
         attempt,
         live,
         status,
         error: e is AppProblem && !stopping ? e.code.name : null,
         errorDetail: detail,
-        run: run(status, healthSamples),
+        run: failedRun,
       );
     } finally {
-      if (healthSession != null) {
-        await healthSession.finish();
-      }
+      await finishHealth();
       busy = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 }

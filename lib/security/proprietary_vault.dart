@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'package:flutter/services.dart';
 
+import '../application/app_log.dart';
 import '../application/app_problem.dart';
 import '../data/catalog.dart';
 
@@ -100,6 +101,11 @@ class AttestationReport {
       reasons.add('No Android Keystore attestation chain available');
     }
     if (policy == AttestationPolicy.strictHardware) {
+      if (certificateChainLength < 2) {
+        reasons.add(
+          'Attestation chain length is $certificateChainLength (need >= 2)',
+        );
+      }
       if (!hardwareBacked) {
         reasons.add('Keystore security level is $securityLevel (need TEE/StrongBox)');
       }
@@ -242,7 +248,10 @@ class ProprietaryVaultService {
     : _channel = channel ?? defaultChannel;
 
   static const defaultChannel = MethodChannel('pocket/vault');
+  static final _validModelId = RegExp(r'^[A-Za-z0-9_-]{1,64}$');
   final MethodChannel _channel;
+
+  static bool isValidModelId(String id) => _validModelId.hasMatch(id);
 
   static String generateNonce() {
     final random = Random.secure();
@@ -262,8 +271,21 @@ class ProprietaryVaultService {
           'Empty attestation response',
         );
       }
-      return AttestationReport.fromMap(raw);
+      final report = AttestationReport.fromMap(raw);
+      if (report.challengeNonce.isNotEmpty && report.challengeNonce != nonce) {
+        throw const AppProblem(
+          Problem.attestationFailed,
+          'Attestation challenge nonce mismatch',
+        );
+      }
+      return report;
+    } on MissingPluginException {
+      throw const AppProblem(
+        Problem.attestationFailed,
+        'Hardware vault attestation is unavailable on this platform',
+      );
     } on PlatformException catch (error) {
+      appLog('vault', 'Attestation failed', error: error);
       throw AppProblem(
         Problem.attestationFailed,
         error.message ?? error.code,
@@ -292,11 +314,17 @@ class ProprietaryVaultService {
       if (raw == null) {
         throw const AppProblem(Problem.proprietaryInvalid);
       }
-      final id = raw['id'] as String;
+      final id = raw['id'] as String?;
+      final vaultFile = raw['vaultFile'] as String?;
+      if (id == null || !isValidModelId(id) || vaultFile == null || vaultFile.isEmpty) {
+        throw const AppProblem(
+          Problem.proprietaryInvalid,
+          'Invalid proprietary container metadata',
+        );
+      }
       final label = (raw['label'] as String?) ?? id;
       final formatName = (raw['format'] as String?) ?? 'gguf';
       final familyName = (raw['family'] as String?) ?? 'general';
-      final vaultFile = raw['vaultFile'] as String;
       final sha = (raw['plainSha256'] as String?) ?? '';
       final size = (raw['plainBytes'] as num?)?.toInt() ?? 0;
       final policy = (raw['policy'] as String?) ?? 'standardDevice';
@@ -317,7 +345,13 @@ class ProprietaryVaultService {
         edition: 'Proprietary Vault · $policy',
         proprietaryPolicy: policy,
       );
+    } on MissingPluginException {
+      throw const AppProblem(
+        Problem.proprietaryInvalid,
+        'Proprietary model vault is unavailable on this platform',
+      );
     } on PlatformException catch (error) {
+      appLog('vault', 'importProprietary failed', error: error);
       final code = Problem.fromCode(error.code) ?? Problem.proprietaryInvalid;
       throw AppProblem(code, error.message);
     }
@@ -330,29 +364,57 @@ class ProprietaryVaultService {
     String modelId, {
     String? policyOverride,
   }) async {
+    if (!isValidModelId(modelId)) {
+      throw const AppProblem(Problem.proprietaryInvalid, 'Invalid modelId');
+    }
+    final nonce = generateNonce();
     try {
       final raw = await _channel.invokeMapMethod<Object?, Object?>(
         'openEphemeral',
         {
           'modelId': modelId,
-          'nonce': generateNonce(),
+          'nonce': nonce,
           'policyOverride': ?policyOverride,
         },
       );
       if (raw == null) {
         throw const AppProblem(Problem.proprietaryInvalid);
       }
+      final handleId = raw['handleId'] as String?;
+      final fd = (raw['fd'] as num?)?.toInt();
+      final procPath = raw['procPath'] as String?;
+      final size = (raw['size'] as num?)?.toInt();
+      if (handleId == null || fd == null || procPath == null || size == null) {
+        throw const AppProblem(
+          Problem.proprietaryInvalid,
+          'Malformed ephemeral handle payload',
+        );
+      }
+      final report = AttestationReport.fromMap(
+        (raw['attestation'] as Map<Object?, Object?>?) ?? const {},
+      );
+      if (report.challengeNonce.isNotEmpty && report.challengeNonce != nonce) {
+        await closeEphemeral(handleId);
+        throw const AppProblem(
+          Problem.attestationFailed,
+          'Attestation challenge nonce mismatch',
+        );
+      }
       return EphemeralModelHandle(
-        handleId: raw['handleId'] as String,
-        fd: (raw['fd'] as num).toInt(),
-        procPath: raw['procPath'] as String,
-        size: (raw['size'] as num).toInt(),
+        handleId: handleId,
+        fd: fd,
+        procPath: procPath,
+        size: size,
         decryptMs: (raw['decryptMs'] as num?)?.toDouble(),
-        attestation: AttestationReport.fromMap(
-          (raw['attestation'] as Map<Object?, Object?>?) ?? const {},
-        ),
+        attestation: report,
+      );
+    } on MissingPluginException {
+      throw const AppProblem(
+        Problem.proprietaryInvalid,
+        'Proprietary model vault is unavailable on this platform',
       );
     } on PlatformException catch (error) {
+      appLog('vault', 'openEphemeral failed', error: error);
       final code = Problem.fromCode(error.code) ?? Problem.attestationFailed;
       throw AppProblem(code, error.message);
     }
@@ -363,18 +425,21 @@ class ProprietaryVaultService {
       await _channel.invokeMethod<void>('closeEphemeral', {
         'handleId': handleId,
       });
-    } on PlatformException {
-      // Best-effort cleanup on unload.
+    } on PlatformException catch (error) {
+      appLog('vault', 'closeEphemeral failed', error: error);
     } on MissingPluginException {
       // Unit-test or unsupported host.
     }
   }
 
   Future<void> removeProprietary(String modelId) async {
+    if (!isValidModelId(modelId)) return;
     try {
       await _channel.invokeMethod<void>('removeProprietary', {
         'modelId': modelId,
       });
+    } on PlatformException catch (error) {
+      appLog('vault', 'removeProprietary failed', error: error);
     } on MissingPluginException {
       // Unit-test or unsupported host.
     }
@@ -394,7 +459,8 @@ class ProprietaryVaultService {
         thermalStatus: raw['thermalStatus'] as String?,
         batteryTempC: (raw['batteryTempC'] as num?)?.toDouble(),
       );
-    } on PlatformException {
+    } on PlatformException catch (error) {
+      appLog('vault', 'memoryStats failed', error: error);
       return null;
     } on MissingPluginException {
       return null;
@@ -408,7 +474,8 @@ class ProprietaryVaultService {
       );
       if (raw == null) return null;
       return DeviceHardwareInfo.fromMap(raw);
-    } on PlatformException {
+    } on PlatformException catch (error) {
+      appLog('vault', 'hardwareInfo failed', error: error);
       return null;
     } on MissingPluginException {
       return null;

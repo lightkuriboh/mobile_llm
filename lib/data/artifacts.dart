@@ -4,13 +4,14 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart' show ChangeNotifier, debugPrint;
+import 'package:flutter/foundation.dart' show ChangeNotifier;
 import 'package:flutter/services.dart';
 import 'package:flutter_edge_ai_onnx/flutter_edge_ai_onnx.dart';
 // The pinned llama.cpp SDK has a bounded GGUF reader but does not export it.
 // ignore: implementation_imports
 import 'package:llamadart/src/core/image/image_model_classifier.dart';
 
+import '../application/app_log.dart';
 import '../application/app_problem.dart';
 import '../security/proprietary_vault.dart';
 import 'catalog.dart';
@@ -76,14 +77,16 @@ class ArtifactStore extends ChangeNotifier {
     OnnxRepoResolver? onnxResolver,
   }) : vault = vault ?? const ProprietaryVaultService(),
        _onnxResolver = onnxResolver ?? _defaultResolveOnnxRepo {
+    _handlerOwner = this;
     channel.setMethodCallHandler((call) async {
+      if (_disposed) return;
       if (call.method == 'progress' && _importingArtifact != null) {
         final denom = _importingArtifact!.bytes > 0
             ? _importingArtifact!.bytes
             : 1;
         _importProgress = ((call.arguments as int) / denom).clamp(0.0, 1.0);
         _lastProgress = _importProgress;
-        notifyListeners();
+        _notify(structural: false);
       } else if (call.method == 'downloadEvent' && call.arguments is Map) {
         handleNativeDownloadEvent(
           Map<String, Object?>.from(call.arguments as Map),
@@ -92,18 +95,33 @@ class ArtifactStore extends ChangeNotifier {
     });
   }
 
+  static ArtifactStore? _handlerOwner;
   final Directory root;
   final ProprietaryVaultService vault;
   final OnnxRepoResolver _onnxResolver;
   static const channel = MethodChannel('pocket/files');
 
   Artifact? _importingArtifact;
+  String? _importingLabel;
   double _importProgress = 0;
   double _lastProgress = 0;
   final List<DownloadTask> _queue = [];
   final Set<String> _nativeJobs = {};
+  final Set<String> _cancelledIds = {};
   bool _pumpingDartQueue = false;
   String? _activeDartTaskId;
+  bool _disposed = false;
+  int _stateVersion = 0;
+
+  /// Increments on structural/lifecycle transitions (enqueue, completion,
+  /// cancellation, import start/end, removal, custom-model changes), but NOT
+  /// on high-frequency byte-progress ticks.
+  int get stateVersion => _stateVersion;
+
+  void _notify({bool structural = true}) {
+    if (structural) _stateVersion++;
+    if (!_disposed) notifyListeners();
+  }
 
   List<DownloadTask> get downloadQueue => List.unmodifiable(_queue);
   DownloadTask? get activeDownload => _queue.isEmpty ? null : _queue.first;
@@ -112,6 +130,7 @@ class ArtifactStore extends ChangeNotifier {
   bool importingAdapter = false;
   bool importingDrafter = false;
   bool importingCustom = false;
+  String? get importingLabel => _importingLabel ?? _importingArtifact?.name;
   bool get isImporting =>
       _importingArtifact != null ||
       importingAdapter ||
@@ -129,6 +148,8 @@ class ArtifactStore extends ChangeNotifier {
   static const _maxAdapterBytes = 512 * 1024 * 1024;
   static const _maxDrafterBytes = 2 * 1024 * 1024 * 1024;
   static const _maxCustomModelBytes = 24 * 1024 * 1024 * 1024;
+  static const _connectTimeout = Duration(seconds: 20);
+  static const _chunkIdleTimeout = Duration(seconds: 45);
 
   double get progress => _importingArtifact != null
       ? _importProgress
@@ -140,6 +161,21 @@ class ArtifactStore extends ChangeNotifier {
       _verification != null || activeDownload?.state == DownloadState.verifying;
   bool _cancelled = false;
   bool _dartDownloadCancelled = false;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    if (identical(_handlerOwner, this)) {
+      channel.setMethodCallHandler(null);
+      _handlerOwner = null;
+    }
+    _cancelled = true;
+    _dartDownloadCancelled = true;
+    _client?.close(force: true);
+    _client = null;
+    _verification?.sendPort.send(null);
+    super.dispose();
+  }
 
   int queuePosition(String id) => _queue.indexWhere((t) => t.id == id);
   bool isQueuedOrActive(Artifact a) => queuePosition(a.name) >= 0;
@@ -156,18 +192,18 @@ class ArtifactStore extends ChangeNotifier {
     _customModels
       ..clear()
       ..addAll(models);
-    notifyListeners();
+    _notify();
   }
 
   void addCustomModel(ChatModel model) {
     _customModels.removeWhere((m) => m.id == model.id);
     _customModels.add(model);
-    notifyListeners();
+    _notify();
   }
 
   void removeCustomModelEntry(String id) {
     _customModels.removeWhere((m) => m.id == id);
-    notifyListeners();
+    _notify();
   }
 
   ChatModel? findModel(String id) {
@@ -185,6 +221,11 @@ class ArtifactStore extends ChangeNotifier {
   bool has(Artifact a) => file(a).existsSync();
 
   bool ready(ChatModel model) {
+    if (model.format == ModelFormat.pte) {
+      return has(model.weights) &&
+          model.tokenizer != null &&
+          has(model.tokenizer!);
+    }
     if (model.isProprietary) return has(model.weights);
     if (model.format == ModelFormat.onnx) {
       return has(model.weights);
@@ -216,7 +257,7 @@ class ArtifactStore extends ChangeNotifier {
       final dir = file(a).parent;
       if (!dir.existsSync()) return 0;
       var total = 0;
-      for (final entry in dir.listSync(followLinks: false)) {
+      for (final entry in dir.listSync(recursive: true, followLinks: false)) {
         if (entry is File) total += entry.lengthSync();
       }
       return total;
@@ -235,14 +276,41 @@ class ArtifactStore extends ChangeNotifier {
     } else {
       final stage = _partial(a);
       if (stage.existsSync()) stage.deleteSync();
+      final etag = File('${stage.path}.etag');
+      if (etag.existsSync()) etag.deleteSync();
     }
-    notifyListeners();
+    _notify();
+  }
+
+  Future<void> discardPartialAsync(Artifact a) async {
+    if (isImporting || isQueuedOrActive(a)) return;
+    if (_isOnnxArtifact(a)) {
+      if (!await file(a).exists()) {
+        final dir = file(a).parent;
+        if (await dir.exists()) await dir.delete(recursive: true);
+      }
+    } else {
+      final stage = _partial(a);
+      if (await stage.exists()) await stage.delete();
+      final etag = File('${stage.path}.etag');
+      if (await etag.exists()) await etag.delete();
+    }
+    _notify();
+  }
+
+  Future<void> cancelImport() async {
+    if (!isImporting) return;
+    _cancelled = true;
+    try {
+      await channel.invokeMethod<void>('cancel');
+    } on MissingPluginException {
+      // Ignore on host platforms without native file picker channel.
+    }
   }
 
   Future<void> cancel() async {
     if (isImporting) {
-      _cancelled = true;
-      await channel.invokeMethod<void>('cancel');
+      await cancelImport();
     }
     final active = activeDownload;
     if (active != null) {
@@ -255,16 +323,20 @@ class ArtifactStore extends ChangeNotifier {
     if (idx < 0) return;
     final task = _queue[idx];
     if (_nativeJobs.contains(id)) {
+      _cancelledIds.add(id);
       try {
         await channel.invokeMethod<void>('cancelDownload', {'id': id});
       } on MissingPluginException {
         // Ignore on platforms without the native download service.
       }
-      if (idx > 0) {
-        _queue.removeAt(idx);
+      // Re-lookup after await in case native events mutated _queue.
+      final currentIdx = queuePosition(id);
+      if (currentIdx > 0) {
+        _queue.removeAt(currentIdx);
         _nativeJobs.remove(id);
+        _cancelledIds.remove(id);
         if (!task.completer.isCompleted) task.completer.complete();
-        notifyListeners();
+        _notify();
       }
       return;
     }
@@ -274,14 +346,15 @@ class ArtifactStore extends ChangeNotifier {
       _verification?.sendPort.send(null);
       return;
     }
-    _queue.removeAt(idx);
+    _queue.remove(task);
     if (!task.completer.isCompleted) task.completer.complete();
-    notifyListeners();
+    _notify();
   }
 
   Future<void> cancelAllDownloads() async {
     final ids = [for (final t in _queue) t.id];
     if (_nativeJobs.isNotEmpty) {
+      _cancelledIds.addAll(_nativeJobs);
       try {
         await channel.invokeMethod<void>('cancelAllDownloads');
       } on MissingPluginException {
@@ -336,11 +409,16 @@ class ArtifactStore extends ChangeNotifier {
           }
         }
       }
-      if (_queue.isNotEmpty) notifyListeners();
+      if (_queue.isNotEmpty) _notify();
     } on MissingPluginException {
       // Host / non-Android platform.
-    } on PlatformException {
-      // Non-fatal startup sync failure.
+    } on PlatformException catch (error, stackTrace) {
+      appLog(
+        'artifacts',
+        'syncNativeDownloads failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
     }
   }
 
@@ -358,6 +436,7 @@ class ArtifactStore extends ChangeNotifier {
     if (downloaded != null) task.downloadedBytes = downloaded;
     if (total != null && total > 0) task.totalBytes = total;
 
+    final previousState = task.state;
     switch (type) {
       case 'queued':
         task.state = DownloadState.queued;
@@ -368,14 +447,17 @@ class ArtifactStore extends ChangeNotifier {
       case 'complete':
         _queue.removeAt(idx);
         _nativeJobs.remove(id);
+        _cancelledIds.remove(id);
         if (!task.completer.isCompleted) task.completer.complete();
       case 'cancelled':
         _queue.removeAt(idx);
         _nativeJobs.remove(id);
+        _cancelledIds.remove(id);
         if (!task.completer.isCompleted) task.completer.complete();
       case 'error':
         _queue.removeAt(idx);
         _nativeJobs.remove(id);
+        _cancelledIds.remove(id);
         final code = event['code'] as String?;
         final message = event['message'] as String?;
         final problem = switch (code) {
@@ -387,7 +469,7 @@ class ArtifactStore extends ChangeNotifier {
           task.completer.completeError(problem);
         }
     }
-    notifyListeners();
+    _notify(structural: type != 'progress' || previousState != task.state);
   }
 
   Future<bool> _tryStartNativeJob(Map<String, Object?> payload) async {
@@ -424,6 +506,29 @@ class ArtifactStore extends ChangeNotifier {
     }
   }
 
+  static String _sanitizeOnnxRelativePath(String rawName) {
+    final trimmed = rawName.trim();
+    if (trimmed.isEmpty ||
+        trimmed.startsWith('/') ||
+        trimmed.contains('\\') ||
+        trimmed.contains('\x00')) {
+      throw AppProblem(
+        Problem.downloadFailed,
+        'Invalid ONNX file path: $rawName',
+      );
+    }
+    final segments = trimmed.split('/');
+    for (final segment in segments) {
+      if (segment.isEmpty || segment == '.' || segment == '..') {
+        throw AppProblem(
+          Problem.downloadFailed,
+          'Invalid ONNX file path: $rawName',
+        );
+      }
+    }
+    return segments.join('/');
+  }
+
   /// Adds an artifact to the background download queue (or awaits it if already
   /// queued) without blocking other models from being enqueued or used.
   Future<void> enqueueDownload(Artifact a, {String? label}) async {
@@ -445,7 +550,8 @@ class ArtifactStore extends ChangeNotifier {
       totalBytes: a.bytes,
     );
     _queue.add(task);
-    notifyListeners();
+    _nativeJobs.add(task.id);
+    _notify();
 
     final nativeStarted = await _tryStartNativeJob({
       'id': task.id,
@@ -462,10 +568,24 @@ class ArtifactStore extends ChangeNotifier {
         },
       ],
     });
-    if (nativeStarted) {
-      _nativeJobs.add(task.id);
+    if (_cancelledIds.remove(task.id) || queuePosition(task.id) < 0) {
+      _nativeJobs.remove(task.id);
+      if (nativeStarted) {
+        try {
+          await channel.invokeMethod<void>('cancelDownload', {'id': task.id});
+        } on MissingPluginException {
+          // Ignore on platforms without native download service.
+        }
+      }
+      _queue.remove(task);
+      if (!task.completer.isCompleted) task.completer.complete();
+      _notify();
       return task.completer.future;
     }
+    if (nativeStarted) {
+      return task.completer.future;
+    }
+    _nativeJobs.remove(task.id);
     unawaited(_pumpDartQueue());
     return task.completer.future;
   }
@@ -490,18 +610,29 @@ class ArtifactStore extends ChangeNotifier {
       totalBytes: model.weights.bytes,
     );
     _queue.add(task);
-    notifyListeners();
+    _notify();
 
     final List<OnnxRemoteFile> remoteFiles;
     try {
-      remoteFiles = await _onnxResolver(repo);
-    } on Object catch (error) {
+      final resolved = await _onnxResolver(repo);
+      remoteFiles = [
+        for (final entry in resolved)
+          (name: _sanitizeOnnxRelativePath(entry.name), url: entry.url),
+      ];
+    } on Object catch (error, stackTrace) {
       final idx = queuePosition(id);
       if (idx >= 0) _queue.removeAt(idx);
-      notifyListeners();
+      _notify();
       if (task.completer.isCompleted) return;
-      debugPrint('ONNX repo resolution failed for $repo: $error');
-      final problem = AppProblem(Problem.downloadFailed, error.toString());
+      appLog(
+        'artifacts',
+        'ONNX repo resolution failed for $repo',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      final problem = error is AppProblem
+          ? error
+          : AppProblem(Problem.downloadFailed, error.toString());
       task.completer.completeError(problem);
       return task.completer.future;
     }
@@ -515,7 +646,8 @@ class ArtifactStore extends ChangeNotifier {
     ];
     task.resolvedOnnxFiles = ordered;
     task.state = DownloadState.queued;
-    notifyListeners();
+    _nativeJobs.add(task.id);
+    _notify();
 
     final targetDir = file(model.weights).parent;
     final nativeStarted = await _tryStartNativeJob({
@@ -534,10 +666,24 @@ class ArtifactStore extends ChangeNotifier {
           },
       ],
     });
-    if (nativeStarted) {
-      _nativeJobs.add(task.id);
+    if (_cancelledIds.remove(task.id) || queuePosition(task.id) < 0) {
+      _nativeJobs.remove(task.id);
+      if (nativeStarted) {
+        try {
+          await channel.invokeMethod<void>('cancelDownload', {'id': task.id});
+        } on MissingPluginException {
+          // Ignore on platforms without native download service.
+        }
+      }
+      _queue.remove(task);
+      if (!task.completer.isCompleted) task.completer.complete();
+      _notify();
       return task.completer.future;
     }
+    if (nativeStarted) {
+      return task.completer.future;
+    }
+    _nativeJobs.remove(task.id);
     unawaited(_pumpDartQueue());
     return task.completer.future;
   }
@@ -548,10 +694,11 @@ class ArtifactStore extends ChangeNotifier {
     }
     if (isImporting || has(a)) return;
     _importingArtifact = a;
+    _importingLabel = a.name;
     _importProgress = 0;
     _lastProgress = 0;
     _cancelled = false;
-    notifyListeners();
+    _notify();
     final target = file(a);
     final stage = File('${target.path}.import');
     try {
@@ -576,15 +723,21 @@ class ArtifactStore extends ChangeNotifier {
       });
       if (!_cancelled) await prepareVerifiedImport(a, stage);
       if (!_cancelled) await stage.rename(target.path);
-    } on Object catch (error) {
+    } on Object catch (error, stackTrace) {
       if (_cancelled) return;
       if (error is AppProblem || error is PlatformException) rethrow;
-      debugPrint(error.toString());
+      appLog(
+        'artifacts',
+        'Artifact import failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
       throw const AppProblem(Problem.importFailed);
     } finally {
       if (await stage.exists()) await stage.delete();
       _importingArtifact = null;
-      notifyListeners();
+      _importingLabel = null;
+      _notify();
     }
   }
 
@@ -607,7 +760,7 @@ class ArtifactStore extends ChangeNotifier {
         _activeDartTaskId = next.id;
         _dartDownloadCancelled = false;
         next.state = DownloadState.downloading;
-        notifyListeners();
+        _notify();
         try {
           if (next.artifact != null) {
             await _runDartArtifactDownload(next, next.artifact!);
@@ -620,17 +773,22 @@ class ArtifactStore extends ChangeNotifier {
           }
           _queue.remove(next);
           if (!next.completer.isCompleted) next.completer.complete();
-        } on Object catch (error) {
+        } on Object catch (error, stackTrace) {
           _queue.remove(next);
           if (_dartDownloadCancelled) {
             if (!next.completer.isCompleted) next.completer.complete();
           } else {
+            if (error is! AppProblem && error is! PlatformException) {
+              appLog(
+                'artifacts',
+                'Download failed for ${next.id}',
+                error: error,
+                stackTrace: stackTrace,
+              );
+            }
             final wrapped = error is AppProblem || error is PlatformException
                 ? error
                 : AppProblem(Problem.downloadFailed, error.toString());
-            if (wrapped is! AppProblem && wrapped is! PlatformException) {
-              debugPrint(error.toString());
-            }
             if (!next.completer.isCompleted) {
               next.completer.completeError(wrapped);
             }
@@ -639,7 +797,7 @@ class ArtifactStore extends ChangeNotifier {
           _client?.close(force: true);
           _client = null;
           _activeDartTaskId = null;
-          notifyListeners();
+          _notify();
         }
       }
     } finally {
@@ -684,7 +842,7 @@ class ArtifactStore extends ChangeNotifier {
     }
     task.state = DownloadState.verifying;
     task.downloadedBytes = a.bytes;
-    notifyListeners();
+    _notify();
     final digest = await _verify(stage);
     if (_dartDownloadCancelled) return;
     if (digest != a.sha) {
@@ -713,21 +871,27 @@ class ArtifactStore extends ChangeNotifier {
       throw const AppProblem(Problem.notEnoughSpace);
     }
 
+    final safeEntries = [
+      for (final entry in entries)
+        (name: _sanitizeOnnxRelativePath(entry.name), url: entry.url),
+    ];
+
     var completedBytes = 0;
-    for (final entry in entries) {
+    for (final entry in safeEntries) {
       final target = File('${dir.path}/${entry.name}');
       if (await target.exists()) {
         completedBytes += await target.length();
       }
     }
     task.downloadedBytes = completedBytes;
-    notifyListeners();
+    _notify();
 
-    for (final entry in entries) {
+    for (final entry in safeEntries) {
       if (_dartDownloadCancelled) return;
       final target = File('${dir.path}/${entry.name}');
       if (await target.exists()) continue;
       final stage = File('${dir.path}/${entry.name}.download');
+      await stage.parent.create(recursive: true);
       final offset = await stage.exists() ? await stage.length() : 0;
       await _download(
         task,
@@ -738,11 +902,12 @@ class ArtifactStore extends ChangeNotifier {
         baseOffset: completedBytes,
       );
       if (_dartDownloadCancelled) return;
+      await target.parent.create(recursive: true);
       await stage.rename(target.path);
       completedBytes += await target.length();
       task.downloadedBytes = completedBytes;
       if (task.totalBytes < completedBytes) task.totalBytes = completedBytes;
-      notifyListeners();
+      _notify();
     }
   }
 
@@ -799,8 +964,11 @@ class ArtifactStore extends ChangeNotifier {
     if (isImporting) return null;
     final stage = File('${root.path}/custom.import');
     importingCustom = true;
+    _importingLabel = displayName.trim().isNotEmpty
+        ? displayName.trim()
+        : 'Custom model';
     _cancelled = false;
-    notifyListeners();
+    _notify();
     try {
       final uri = await channel.invokeMethod<String>('pick');
       if (uri == null || _cancelled) return null;
@@ -842,7 +1010,8 @@ class ArtifactStore extends ChangeNotifier {
       final relPath = 'custom/$modelId.$ext';
       final dest = File('${root.path}/$relPath');
       await dest.parent.create(recursive: true);
-      if (!_cancelled) await stage.rename(dest.path);
+      if (_cancelled) return null;
+      await stage.rename(dest.path);
       final model = ChatModel(
         modelId,
         label,
@@ -857,20 +1026,26 @@ class ArtifactStore extends ChangeNotifier {
       );
       addCustomModel(model);
       return model;
-    } on Object catch (error) {
+    } on Object catch (error, stackTrace) {
       if (_cancelled) return null;
       if (error is AppProblem || error is PlatformException) rethrow;
       if (error is FormatException) {
         throw AppProblem(Problem.invalidWeightFile, error.message);
       }
-      debugPrint(error.toString());
+      appLog(
+        'artifacts',
+        'Custom model import failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
       throw const AppProblem(Problem.importFailed);
     } finally {
       try {
         if (await stage.exists()) await stage.delete();
       } finally {
         importingCustom = false;
-        notifyListeners();
+        _importingLabel = null;
+        _notify();
       }
     }
   }
@@ -880,10 +1055,14 @@ class ArtifactStore extends ChangeNotifier {
     if (isImporting || !model.isCustom || model.format != ModelFormat.gguf) {
       return null;
     }
+    if (!ProprietaryVaultService.isValidModelId(model.id)) {
+      throw const AppProblem(Problem.importFailed, 'Invalid model identifier');
+    }
     final stage = File('${root.path}/projector.import');
     importingCustom = true;
+    _importingLabel = '${model.label} projector';
     _cancelled = false;
-    notifyListeners();
+    _notify();
     try {
       final uri = await channel.invokeMethod<String>('pick');
       if (uri == null || _cancelled) return null;
@@ -905,6 +1084,7 @@ class ArtifactStore extends ChangeNotifier {
       final relPath = 'custom/${model.id}_mmproj.gguf';
       final dest = File('${root.path}/$relPath');
       await dest.parent.create(recursive: true);
+      if (_cancelled) return null;
       await stage.rename(dest.path);
       final updated = ChatModel(
         model.id,
@@ -925,19 +1105,26 @@ class ArtifactStore extends ChangeNotifier {
       );
       addCustomModel(updated);
       return updated;
-    } on Object catch (error) {
+    } on Object catch (error, stackTrace) {
       if (_cancelled) return null;
       if (error is AppProblem || error is PlatformException) rethrow;
       if (error is FormatException) {
         throw AppProblem(Problem.invalidWeightFile, error.message);
       }
+      appLog(
+        'artifacts',
+        'Custom projector import failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
       throw const AppProblem(Problem.importFailed);
     } finally {
       try {
         if (await stage.exists()) await stage.delete();
       } finally {
         importingCustom = false;
-        notifyListeners();
+        _importingLabel = null;
+        _notify();
       }
     }
   }
@@ -950,8 +1137,9 @@ class ArtifactStore extends ChangeNotifier {
   }) async {
     if (isImporting) return null;
     importingCustom = true;
+    _importingLabel = 'Proprietary model (.pmllm)';
     _cancelled = false;
-    notifyListeners();
+    _notify();
     try {
       final uri = await channel.invokeMethod<String>('pick');
       if (uri == null || _cancelled) return null;
@@ -960,16 +1148,22 @@ class ArtifactStore extends ChangeNotifier {
         passphrase: passphrase,
         policyOverride: policyOverride,
       );
+      if (_cancelled) return null;
       addCustomModel(model);
       return model;
     } finally {
       importingCustom = false;
-      notifyListeners();
+      _importingLabel = null;
+      _notify();
     }
   }
 
-  Directory _adapterDirectory(ChatModel model) =>
-      Directory('${root.path}/adapters/${model.id}');
+  Directory _adapterDirectory(ChatModel model) {
+    if (!ProprietaryVaultService.isValidModelId(model.id)) {
+      throw ArgumentError.value(model.id, 'model.id', 'Invalid model id');
+    }
+    return Directory('${root.path}/adapters/${model.id}');
+  }
 
   String _adapterExtension(ChatModel model) =>
       model.format == ModelFormat.liteRtLm ? 'tflite' : 'gguf';
@@ -991,11 +1185,21 @@ class ArtifactStore extends ChangeNotifier {
       }
       final input = await file.open();
       try {
-        final header = await input.read(8);
-        if (header.length < 8) {
+        final header = await input.read(16);
+        if (header.length < 16) {
           throw const FormatException('Truncated LiteRT LoRA header');
         }
         // Standard TFLite FlatBuffer has magic 'TFL3' at offset 4, or raw LoRA bin.
+        final isTflite =
+            header[4] == 0x54 &&
+            header[5] == 0x46 &&
+            header[6] == 0x4C &&
+            header[7] == 0x33;
+        final allZero = header.every((b) => b == 0);
+        final looksLikeTextDoc = header[0] == 0x3C || header[0] == 0x7B;
+        if (!isTflite && (allZero || looksLikeTextDoc)) {
+          throw const FormatException('Invalid LiteRT LoRA adapter binary');
+        }
         final labelFile = File('${file.path}.label');
         if (await labelFile.exists()) {
           final text = (await labelFile.readAsString()).trim();
@@ -1050,8 +1254,11 @@ class ArtifactStore extends ChangeNotifier {
     }
     final stage = File('${root.path}/adapter.import');
     importingAdapter = true;
+    _importingLabel = customLabel?.trim().isNotEmpty == true
+        ? customLabel!.trim()
+        : '${model.label} LoRA';
     _cancelled = false;
-    notifyListeners();
+    _notify();
     try {
       final uri = await channel.invokeMethod<String>('pick');
       if (uri == null || _cancelled) return;
@@ -1076,20 +1283,26 @@ class ArtifactStore extends ChangeNotifier {
           await File('$target.label').writeAsString(customLabel.trim());
         }
       }
-    } on Object catch (error) {
+    } on Object catch (error, stackTrace) {
       if (_cancelled) return;
       if (error is AppProblem || error is PlatformException) rethrow;
       if (error is FormatException) {
         throw const AppProblem(Problem.invalidLoraAdapter);
       }
-      debugPrint(error.toString());
+      appLog(
+        'artifacts',
+        'LoRA adapter import failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
       throw const AppProblem(Problem.importFailed);
     } finally {
       try {
         if (await stage.exists()) await stage.delete();
       } finally {
         importingAdapter = false;
-        notifyListeners();
+        _importingLabel = null;
+        _notify();
       }
     }
   }
@@ -1102,13 +1315,17 @@ class ArtifactStore extends ChangeNotifier {
       final label = File('${target.path}.label');
       if (await label.exists()) await label.delete();
     }
-    notifyListeners();
+    _notify();
   }
 
   // --- Draft / MTP Model Management for llama.cpp speculative decoding ---
 
-  Directory _drafterDirectory(ChatModel model) =>
-      Directory('${root.path}/drafters/${model.id}');
+  Directory _drafterDirectory(ChatModel model) {
+    if (!ProprietaryVaultService.isValidModelId(model.id)) {
+      throw ArgumentError.value(model.id, 'model.id', 'Invalid model id');
+    }
+    return Directory('${root.path}/drafters/${model.id}');
+  }
 
   File? drafterFile(ChatModel model, String id) {
     if (!model.supportsExternalDrafter || !_shaId.hasMatch(id)) return null;
@@ -1147,8 +1364,9 @@ class ArtifactStore extends ChangeNotifier {
     }
     final stage = File('${root.path}/drafter.import');
     importingDrafter = true;
+    _importingLabel = '${model.label} draft model';
     _cancelled = false;
-    notifyListeners();
+    _notify();
     try {
       final uri = await channel.invokeMethod<String>('pick');
       if (uri == null || _cancelled) return;
@@ -1169,20 +1387,26 @@ class ArtifactStore extends ChangeNotifier {
       }
       final directory = await _drafterDirectory(model).create(recursive: true);
       if (!_cancelled) await stage.rename('${directory.path}/$id.gguf');
-    } on Object catch (error) {
+    } on Object catch (error, stackTrace) {
       if (_cancelled) return;
       if (error is AppProblem || error is PlatformException) rethrow;
       if (error is FormatException) {
         throw const AppProblem(Problem.invalidDrafter);
       }
-      debugPrint(error.toString());
+      appLog(
+        'artifacts',
+        'Drafter import failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
       throw const AppProblem(Problem.importFailed);
     } finally {
       try {
         if (await stage.exists()) await stage.delete();
       } finally {
         importingDrafter = false;
-        notifyListeners();
+        _importingLabel = null;
+        _notify();
       }
     }
   }
@@ -1190,14 +1414,14 @@ class ArtifactStore extends ChangeNotifier {
   Future<void> removeDrafter(ChatModel model, String id) async {
     if (isImporting) return;
     await drafterFile(model, id)?.delete();
-    notifyListeners();
+    _notify();
   }
 
   Future<String?> _verify(File stage) async {
     final results = _verification = ReceivePort();
     Isolate? worker;
     try {
-      notifyListeners();
+      _notify();
       worker = await Isolate.spawn(_hashFile, (
         stage.path,
         results.sendPort,
@@ -1221,25 +1445,31 @@ class ArtifactStore extends ChangeNotifier {
     required int expectedBytes,
     required int baseOffset,
   }) async {
-    final client = _client = HttpClient()..autoUncompress = false;
-    final req = await client.getUrl(url);
-    if (offset > 0) req.headers.set('Range', 'bytes=$offset-');
-    final response = await req.close();
-    final resume =
-        offset > 0 &&
-        response.statusCode == 206 &&
-        response.headers.value('content-range')?.startsWith('bytes $offset-') ==
-            true;
-    if (!resume && response.statusCode != 200) {
-      throw HttpException('Download returned HTTP ${response.statusCode}');
-    }
-    final out = await stage.open(
-      mode: resume ? FileMode.append : FileMode.write,
-    );
-    var count = resume ? offset : 0;
-    var tick = count;
+    final client = _client = HttpClient()
+      ..autoUncompress = false
+      ..connectionTimeout = _connectTimeout;
+    RandomAccessFile? out;
     try {
-      await for (final chunk in response) {
+      final req = await client.getUrl(url).timeout(_connectTimeout);
+      if (offset > 0) req.headers.set('Range', 'bytes=$offset-');
+      final response = await req.close().timeout(_connectTimeout);
+      final resume =
+          offset > 0 &&
+          response.statusCode == 206 &&
+          response.headers
+                  .value('content-range')
+                  ?.startsWith('bytes $offset-') ==
+              true;
+      if (!resume && response.statusCode != 200) {
+        throw HttpException('Download returned HTTP ${response.statusCode}');
+      }
+      final expectedTotal = response.contentLength >= 0
+          ? (resume ? offset + response.contentLength : response.contentLength)
+          : null;
+      out = await stage.open(mode: resume ? FileMode.append : FileMode.write);
+      var count = resume ? offset : 0;
+      var tick = count;
+      await for (final chunk in response.timeout(_chunkIdleTimeout)) {
         if (_dartDownloadCancelled) break;
         count += chunk.length;
         if (expectedBytes > 0 && count > expectedBytes) {
@@ -1252,14 +1482,24 @@ class ArtifactStore extends ChangeNotifier {
           if (task.totalBytes < task.downloadedBytes) {
             task.totalBytes = task.downloadedBytes;
           }
-          notifyListeners();
+          _notify(structural: false);
         }
       }
       if (_dartDownloadCancelled) throw StateError('Download paused');
+      if (expectedBytes == 0 &&
+          expectedTotal != null &&
+          count != expectedTotal) {
+        throw AppProblem(
+          Problem.downloadFailed,
+          'Incomplete download ($count/$expectedTotal bytes)',
+        );
+      }
       task.downloadedBytes = baseOffset + count;
-      notifyListeners();
+      _notify(structural: false);
     } finally {
-      await out.close();
+      await out?.close();
+      client.close(force: _dartDownloadCancelled);
+      if (identical(_client, client)) _client = null;
     }
   }
 
@@ -1267,15 +1507,23 @@ class ArtifactStore extends ChangeNotifier {
     if (isModelDownloading(model)) return;
     if (model.isProprietary) {
       await vault.removeProprietary(model.id);
+      if (ProprietaryVaultService.isValidModelId(model.id)) {
+        for (final dir in [
+          Directory('${root.path}/adapters/${model.id}'),
+          Directory('${root.path}/drafters/${model.id}'),
+        ]) {
+          if (await dir.exists()) await dir.delete(recursive: true);
+        }
+      }
       removeCustomModelEntry(model.id);
-      notifyListeners();
+      _notify();
       return;
     }
     if (model.format == ModelFormat.onnx) {
       final dir = file(model.weights).parent;
       if (await dir.exists()) await dir.delete(recursive: true);
       if (model.isCustom) removeCustomModelEntry(model.id);
-      notifyListeners();
+      _notify();
       return;
     }
     final p = model.projector;
@@ -1298,15 +1546,23 @@ class ArtifactStore extends ChangeNotifier {
       if (p != null && !shared) p,
       if (tokenizer != null && !sharedTokenizer) tokenizer,
     ]) {
-      for (final suffix in ['', '.download', '.import']) {
+      for (final suffix in ['', '.download', '.download.etag', '.import']) {
         final item = File('${file(a).path}$suffix');
         if (await item.exists()) await item.delete();
       }
     }
     if (model.isCustom) {
+      if (ProprietaryVaultService.isValidModelId(model.id)) {
+        for (final dir in [
+          Directory('${root.path}/adapters/${model.id}'),
+          Directory('${root.path}/drafters/${model.id}'),
+        ]) {
+          if (await dir.exists()) await dir.delete(recursive: true);
+        }
+      }
       removeCustomModelEntry(model.id);
     }
-    notifyListeners();
+    _notify();
   }
 }
 
